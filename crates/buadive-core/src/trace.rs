@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -37,6 +38,12 @@ pub struct RunMetrics {
     pub first_intent_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_transcript_ms: Option<u64>,
+    /// Measured from detection of the last voiced frame, including silence
+    /// detection and recognition, to the first dispatch or a local reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_end_to_dispatch_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_end_to_reply_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,29 +190,35 @@ impl TraceEvent {
     }
 
     pub fn to_markdown(&self) -> String {
-        let mut out = format!(
-            "### [Step {}] {} ({:?})\n- Time: `{}`\n",
+        let mut out = String::with_capacity(self.content.len() + 96);
+        self.write_markdown(&mut out).expect("formatting a string");
+        out
+    }
+
+    fn write_markdown(&self, out: &mut String) -> std::fmt::Result {
+        writeln!(out,
+            "### [Step {}] {} ({:?})\n- Time: `{}`",
             self.step,
             self.title,
             self.kind,
             self.timestamp.format("%H:%M:%S%.3f")
-        );
+        )?;
         if let Some(ms) = self.duration_ms {
-            out.push_str(&format!("- Duration: `{} ms`\n", ms));
+            writeln!(out, "- Duration: `{} ms`", ms)?;
         }
         if let Some(tool) = &self.tool_name {
-            out.push_str(&format!("- Tool: `{}`\n", tool));
+            writeln!(out, "- Tool: `{}`", tool)?;
         }
         if let Some(args) = &self.tool_args {
-            out.push_str(&format!(
-                "```json\n{}\n```\n",
+            writeln!(out,
+                "```json\n{}\n```",
                 serde_json::to_string_pretty(args).unwrap_or_default()
-            ));
+            )?;
         }
         if !self.content.trim().is_empty() {
-            out.push_str(&format!("\n{}\n", self.content.trim()));
+            writeln!(out, "\n{}", self.content.trim())?;
         }
-        out
+        Ok(())
     }
 }
 
@@ -218,9 +231,17 @@ pub struct RunTrace {
     pub reasoning_effort: String,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// Cumulative active time for the conversation, excluding idle time.
     pub total_ms: Option<u64>,
+    #[serde(default)]
+    pub command_started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_command_ms: Option<u64>,
+    #[serde(default)]
+    pub session_model_calls: usize,
     pub success: Option<bool>,
     pub summary: Option<String>,
+    /// Current command only. Earlier sessions and models must not leak stale timings into it.
     #[serde(default)]
     pub metrics: RunMetrics,
     pub events: Vec<TraceEvent>,
@@ -233,15 +254,19 @@ impl RunTrace {
         model: impl Into<String>,
         reasoning_effort: impl Into<String>,
     ) -> Self {
+        let now = Utc::now();
         Self {
             run_id: Uuid::new_v4().to_string(),
             goal: goal.into(),
             provider: provider.into(),
             model: model.into(),
             reasoning_effort: reasoning_effort.into(),
-            started_at: Utc::now(),
+            started_at: now,
             finished_at: None,
             total_ms: None,
+            command_started_at: Some(now),
+            last_command_ms: None,
+            session_model_calls: 0,
             success: None,
             summary: None,
             metrics: RunMetrics::default(),
@@ -260,7 +285,10 @@ impl RunTrace {
             self.started_at.to_rfc3339()
         );
         if let Some(ms) = self.total_ms {
-            out.push_str(&format!("- **Total Duration**: `{} ms`\n", ms));
+            out.push_str(&format!("- **Session**: `{ms} ms active, {} planning calls`\n", self.session_model_calls));
+        }
+        if let Some(ms) = self.last_command_ms {
+            out.push_str(&format!("- **Latest command**: `{ms} ms`\n"));
         }
         if let Some(ok) = self.success {
             out.push_str(&format!("- **Outcome**: {}\n", if ok { "SUCCESS" } else { "FAILED" }));
@@ -271,6 +299,8 @@ impl RunTrace {
         if self.metrics.has_any_timing() {
             let m = &self.metrics;
             let mut parts = Vec::new();
+            if let Some(v) = m.speech_end_to_dispatch_ms { parts.push(format!("speech_end_to_dispatch={v}ms")); }
+            if let Some(v) = m.speech_end_to_reply_ms { parts.push(format!("speech_end_to_reply={v}ms")); }
             if let Some(v) = m.readiness_ms { parts.push(format!("readiness={}ms", v)); }
             if let Some(v) = m.first_output_ms { parts.push(format!("first_output={}ms", v)); }
             if let Some(v) = m.first_valid_command_ms { parts.push(format!("first_cmd={}ms", v)); }
@@ -285,11 +315,12 @@ impl RunTrace {
             if m.screenshot_bytes > 0 { parts.push(format!("screenshots={}B", m.screenshot_bytes)); }
             if m.started_before_speech_end { parts.push("pre_speech_end=true".into()); }
             parts.push(format!("state={}", m.verification_state.label()));
-            out.push_str(&format!("- **Metrics**: `{}`\n", parts.join(" | ")));
+            out.push_str(&format!("- **Latest command metrics**: `{}`\n", parts.join(" | ")));
         }
         out.push_str("\n---\n\n");
+        out.reserve(self.events.iter().map(|ev| ev.content.len() + 96).sum());
         for ev in &self.events {
-            out.push_str(&ev.to_markdown());
+            ev.write_markdown(&mut out).expect("formatting a string");
             out.push('\n');
         }
         out
@@ -304,6 +335,7 @@ impl RunTrace {
 pub struct TraceStore {
     inner: Arc<RwLock<Vec<RunTrace>>>,
     tx: broadcast::Sender<(String, TraceEvent)>,
+    changes: watch::Sender<()>,
 }
 
 impl Default for TraceStore {
@@ -318,11 +350,18 @@ impl TraceStore {
         Self {
             inner: Arc::new(RwLock::new(Vec::new())),
             tx,
+            changes: watch::channel(()).0,
         }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<(String, TraceEvent)> {
         self.tx.subscribe()
+    }
+
+    /// A coalescing notification for views that read their data from the store.
+    /// Subscribers that need each payload still use the full event stream.
+    pub fn subscribe_changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     pub fn start_run(&self, trace: RunTrace) -> String {
@@ -342,6 +381,9 @@ impl TraceStore {
         let mut guard = self.inner.write();
         let run = guard.last_mut().filter(|r| r.run_id == id)?;
         run.finished_at = None;
+        run.command_started_at = Some(Utc::now());
+        run.last_command_ms = None;
+        run.metrics = RunMetrics::default();
         run.success = None;
         run.summary = None;
         run.goal = goal.to_owned();
@@ -362,10 +404,11 @@ impl TraceStore {
             event.kind,
             TraceEventKind::RunStarted | TraceEventKind::ToolResult | TraceEventKind::Error
         );
+        let broadcast = (self.tx.receiver_count() != 0).then(|| (run_id.to_owned(), event.clone()));
         let exported = {
             let mut guard = self.inner.write();
             if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
-                run.events.push(event.clone());
+                run.events.push(event);
                 if should_flush {
                     Some(run.to_markdown())
                 } else {
@@ -375,7 +418,10 @@ impl TraceStore {
                 None
             }
         };
-        let _ = self.tx.send((run_id.to_string(), event));
+        if let Some(payload) = broadcast {
+            let _ = self.tx.send(payload);
+        }
+        let _ = self.changes.send(());
         #[cfg(not(test))]
         if let Some(md) = exported {
             Self::write_latest_trace(&md);
@@ -415,9 +461,13 @@ impl TraceStore {
             if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
                 let now = Utc::now();
                 run.finished_at = Some(now);
-                let start = run.events.iter().rev().find(|e| e.kind == TraceEventKind::RunStarted)
-                    .map_or(run.started_at, |e| e.timestamp);
-                run.total_ms = Some(run.total_ms.unwrap_or(0) + (now - start).num_milliseconds().max(0) as u64);
+                let start = run.command_started_at.unwrap_or(run.started_at);
+                let ms = (now - start).num_milliseconds().max(0) as u64;
+                if run.last_command_ms.is_none() {
+                    run.total_ms = Some(run.total_ms.unwrap_or(0).saturating_add(ms));
+                    run.session_model_calls += run.metrics.model_calls;
+                    run.last_command_ms = Some(ms);
+                }
                 run.success = Some(success);
                 run.summary = Some(summary.into());
                 Some(run.to_markdown())
@@ -425,15 +475,10 @@ impl TraceStore {
                 None
             }
         };
+        let _ = self.changes.send(());
         #[cfg(not(test))]
         if let Some(md) = exported {
-            let log_dir = crate::AppConfig::config_path()
-                .parent()
-                .map(|p| p.join("logs"))
-                .unwrap_or_else(|| std::env::temp_dir().join("buadive-logs"));
-            if std::fs::create_dir_all(&log_dir).is_ok() {
-                let _ = std::fs::write(log_dir.join("latest-trace.md"), md);
-            }
+            Self::write_latest_trace(&md);
         }
         #[cfg(test)]
         let _ = exported;
@@ -441,6 +486,42 @@ impl TraceStore {
 
     pub fn runs(&self) -> Vec<RunTrace> {
         self.inner.read().clone()
+    }
+
+    /// Refresh a previous snapshot from this store. Events are append-only, but
+    /// metadata can change even on an older run. A missed notification is safe.
+    pub fn sync_runs(&self, snapshot: &mut Vec<RunTrace>) {
+        let runs = self.inner.read();
+        // The store can evict a prefix when a new run exceeds the 50-run limit.
+        let expired = runs.first()
+            .and_then(|first| snapshot.iter().position(|old| old.run_id == first.run_id))
+            .unwrap_or(snapshot.len());
+        snapshot.drain(..expired);
+        snapshot.truncate(runs.len());
+        for (cached, run) in snapshot.iter_mut().zip(runs.iter()) {
+            let count = cached.events.len();
+            if cached.run_id != run.run_id || cached.started_at != run.started_at
+                || count > run.events.len()
+                || (count > 0 && cached.events[count - 1].id != run.events[count - 1].id)
+            {
+                *cached = run.clone();
+                continue;
+            }
+            cached.goal.clone_from(&run.goal);
+            cached.provider.clone_from(&run.provider);
+            cached.model.clone_from(&run.model);
+            cached.reasoning_effort.clone_from(&run.reasoning_effort);
+            cached.finished_at = run.finished_at;
+            cached.total_ms = run.total_ms;
+            cached.command_started_at = run.command_started_at;
+            cached.last_command_ms = run.last_command_ms;
+            cached.session_model_calls = run.session_model_calls;
+            cached.success = run.success;
+            cached.summary.clone_from(&run.summary);
+            cached.metrics.clone_from(&run.metrics);
+            cached.events.extend_from_slice(&run.events[count..]);
+        }
+        snapshot.extend_from_slice(&runs[snapshot.len()..]);
     }
 
     pub fn latest_run(&self) -> Option<RunTrace> {
@@ -455,6 +536,87 @@ impl TraceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_view_keeps_events_and_matches_full_history_through_rollover() {
+        let store = TraceStore::new();
+        let mut view = Vec::new();
+        let check = |view: &mut Vec<RunTrace>| {
+            store.sync_runs(view);
+            assert_eq!(serde_json::to_vec(view).unwrap(), serde_json::to_vec(&store.runs()).unwrap());
+        };
+        check(&mut view);
+        let first = store.start_run(RunTrace::new("first", "offline", "m", "low"));
+        store.push_event(&first, TraceEvent::new(0, TraceEventKind::RunStarted, "Start", "first"));
+        check(&mut view);
+        let original_content = view[0].events[0].content.as_ptr();
+        for step in 1..8 {
+            store.push_event(&first, TraceEvent::new(step, TraceEventKind::ToolCall, "Open", "test"));
+        }
+        store.update_metrics(&first, |m| m.streamed_actions = 7);
+        store.finish_run(&first, true, "test summary");
+        check(&mut view);
+        assert_eq!(view[0].events[0].content.as_ptr(), original_content);
+        assert_eq!(store.resume(&first, "second"), Some(8));
+        store.update_model_info(&first, "next", "m2", "high");
+        check(&mut view);
+        for _ in 0..49 {
+            store.start_run(RunTrace::new("another", "offline", "m", "low"));
+        }
+        store.update_goal(&first, "updated older run");
+        check(&mut view);
+        assert_eq!(view[0].events[0].content.as_ptr(), original_content);
+        for _ in 0..3 {
+            store.start_run(RunTrace::new("evicts", "offline", "m", "low"));
+        }
+        check(&mut view);
+        assert_eq!(view.len(), 50);
+        assert!(view.iter().all(|r| r.run_id != first));
+    }
+
+    #[tokio::test]
+    async fn view_notifications_coalesce_without_losing_individual_events() {
+        let store = TraceStore::new();
+        let mut changes = store.subscribe_changes();
+        let mut events = store.subscribe();
+        let id = store.start_run(RunTrace::new("test", "local", "m", "low"));
+        for step in 0..3 {
+            store.push_event(&id, TraceEvent::new(step, TraceEventKind::ToolCall, "Open", "test"));
+        }
+        changes.changed().await.unwrap();
+        assert!(!changes.has_changed().unwrap());
+        for step in 0..3 {
+            assert_eq!(events.try_recv().unwrap().1.step, step);
+        }
+        store.finish_run(&id, true, "done");
+        assert!(changes.has_changed().unwrap());
+    }
+
+    #[test]
+    fn latest_command_does_not_inherit_provider_latency_or_calls() {
+        let store = TraceStore::new();
+        let mut trace = RunTrace::new("first", "antigravity", "one", "medium");
+        trace.command_started_at = Some(Utc::now() - chrono::Duration::seconds(50));
+        let id = store.start_run(trace);
+        store.update_metrics(&id, |m| {
+            m.first_output_ms = Some(16_709);
+            m.first_dispatch_ms = Some(2_001);
+            m.model_calls = 15;
+        });
+        store.finish_run(&id, true, "done");
+        let first_ms = store.get_run(&id).unwrap().total_ms.unwrap();
+        store.resume(&id, "Are you here?").unwrap();
+        store.update_model_info(&id, "codex", "two", "medium");
+        let running = store.get_run(&id).unwrap();
+        assert_eq!(running.last_command_ms, None);
+        assert_eq!(running.metrics, RunMetrics::default());
+        assert_eq!(running.session_model_calls, 15);
+        store.finish_run(&id, true, "I'm here");
+        let done = store.get_run(&id).unwrap();
+        assert_eq!(done.total_ms, Some(first_ms + done.last_command_ms.unwrap()));
+        assert_eq!(done.metrics.model_calls, 0);
+        assert_eq!(done.session_model_calls, 15);
+    }
 
     #[test]
     fn four_phrases_share_one_trace_and_keep_their_steps() {
@@ -495,6 +657,13 @@ mod tests {
         assert!(md.contains("Open YouTube and go to MrBeast"));
         assert!(md.contains("open_url"));
         assert!(md.contains("42 ms"));
+        let event = &run.events[0];
+        let expected = format!(
+            "### [Step 1] open_url (ToolCall)\n- Time: `{}`\n- Duration: `42 ms`\n- Tool: `open_url`\n```json\n{{\n  \"url\": \"https://www.youtube.com/@MrBeast/videos\"\n}}\n```\n\nOpening YouTube\n",
+            event.timestamp.format("%H:%M:%S%.3f"),
+        );
+        assert_eq!(event.to_markdown(), expected);
+        assert!(md.ends_with(&format!("{expected}\n")));
         let json = run.to_json_pretty();
         assert!(json.contains("gemini-helium-low"));
     }

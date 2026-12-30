@@ -1,9 +1,42 @@
 //! Inter is shipped with the app so native overlays and the Rune UI share metrics.
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use tiny_skia::Pixmap;
 
 pub const TRACKING: f32 = -0.06;
+
+// The cursor and notch repaint the same text at animation frame rate. Cache
+// only coverage masks, never labels, positions or colors. Each rendering
+// thread has its own bounded cache and never waits on the other overlay.
+#[derive(Default)]
+struct GlyphCache {
+    entries: HashMap<(usize, u32, u16), (Metrics, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl GlyphCache {
+    fn glyph(&mut self, font: &Font, ch: char, px: f32) -> &(Metrics, Vec<u8>) {
+        let index = font.lookup_glyph_index(ch);
+        let key = (font.file_hash(), px.to_bits(), index);
+        if (self.entries.len() >= 512 || self.bytes >= 256 * 1024)
+            && !self.entries.contains_key(&key)
+        {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+        self.entries.entry(key).or_insert_with(|| {
+            let glyph = font.rasterize_indexed(index, px);
+            self.bytes += glyph.1.len();
+            glyph
+        })
+    }
+}
+
+thread_local! {
+    static GLYPHS: RefCell<GlyphCache> = RefCell::new(GlyphCache::default());
+}
 
 pub fn inter(semibold: bool) -> Option<&'static Font> {
     static REGULAR: OnceLock<Option<Font>> = OnceLock::new();
@@ -76,34 +109,53 @@ pub fn draw_text(
     let data = pixmap.data_mut();
     let mut pen_x = start_x as f32;
 
-    for ch in text.chars() {
-        let (metrics, bitmap) = font.rasterize(ch, px);
-        let gx0 = pen_x.round() as i32 + metrics.xmin;
-        let gy0 = baseline_y - metrics.height as i32 - metrics.ymin;
+    GLYPHS.with_borrow_mut(|cache| {
+        for ch in text.chars() {
+            let (metrics, bitmap) = cache.glyph(font, ch, px);
+            let gx0 = pen_x.round() as i32 + metrics.xmin;
+            let gy0 = baseline_y - metrics.height as i32 - metrics.ymin;
 
-        for row in 0..metrics.height {
-            let dy = gy0 + row as i32;
-            if dy < 0 || dy >= h {
-                continue;
-            }
-            for col in 0..metrics.width {
-                let dx = gx0 + col as i32;
-                if dx < 0 || dx >= w {
+            for row in 0..metrics.height {
+                let dy = gy0 + row as i32;
+                if dy < 0 || dy >= h {
                     continue;
                 }
-                let cov = bitmap[row * metrics.width + col];
-                if cov == 0 {
-                    continue;
+                for col in 0..metrics.width {
+                    let dx = gx0 + col as i32;
+                    if dx < 0 || dx >= w {
+                        continue;
+                    }
+                    let cov = bitmap[row * metrics.width + col];
+                    if cov == 0 {
+                        continue;
+                    }
+                    let idx = ((dy * w + dx) * 4) as usize;
+                    let sa = cov as f32 / 255.0;
+                    let inv = 1.0 - sa;
+                    data[idx] = (rgb.0 as f32 * sa + data[idx] as f32 * inv).min(255.0) as u8;
+                    data[idx + 1] =
+                        (rgb.1 as f32 * sa + data[idx + 1] as f32 * inv).min(255.0) as u8;
+                    data[idx + 2] =
+                        (rgb.2 as f32 * sa + data[idx + 2] as f32 * inv).min(255.0) as u8;
+                    data[idx + 3] = (sa * 255.0 + data[idx + 3] as f32 * inv).min(255.0) as u8;
                 }
-                let idx = ((dy * w + dx) * 4) as usize;
-                let sa = cov as f32 / 255.0;
-                let inv = 1.0 - sa;
-                data[idx] = (rgb.0 as f32 * sa + data[idx] as f32 * inv).min(255.0) as u8;
-                data[idx + 1] = (rgb.1 as f32 * sa + data[idx + 1] as f32 * inv).min(255.0) as u8;
-                data[idx + 2] = (rgb.2 as f32 * sa + data[idx + 2] as f32 * inv).min(255.0) as u8;
-                data[idx + 3] = (sa * 255.0 + data[idx + 3] as f32 * inv).min(255.0) as u8;
             }
+            pen_x += advance(metrics.advance_width, px);
         }
-        pen_x += advance(metrics.advance_width, px);
+    });
+}
+
+#[test]
+fn cached_glyphs_match_fontdue_across_faces_sizes_and_eviction() {
+    let mut cache = GlyphCache::default();
+    for i in 0..800 {
+        let font = inter(i % 2 == 0).unwrap();
+        let ch = char::from_u32(33 + i % 91).unwrap();
+        let px = 10. + (i / 91) as f32 * 1.5;
+        let (metrics, bitmap) = cache.glyph(font, ch, px);
+        let expected = font.rasterize(ch, px);
+        assert_eq!(*metrics, expected.0);
+        assert_eq!(*bitmap, expected.1);
+        assert!(cache.entries.len() <= 512);
     }
 }

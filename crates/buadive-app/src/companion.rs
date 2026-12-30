@@ -8,7 +8,7 @@ use buadive_core::{
     SteerEvent, SteeringHub, TraceEventKind,
 };
 use buadive_providers::{
-    discovery::fallback_models, probe_all_providers, test_byok_connection, ModelInfo, ProviderStatus,
+    discovery::{fallback_models, probe_configured}, probe_all_providers, test_byok_connection, ModelInfo, ProviderStatus,
 };
 use buadive_voice::{
     list_input_devices, IncrementalWordSteerer, SteerDecision, VoiceEngine, VoiceUiState,
@@ -148,6 +148,7 @@ pub struct CompanionState {
     details: bool,
     settings_page: usize,
     update_status: String,
+    available_update: Option<crate::updates::Candidate>,
     checking: bool,
     connecting: Option<ProviderKind>,
     signout_confirm: Option<ProviderKind>,
@@ -200,13 +201,14 @@ impl CompanionState {
             cli_startup: deps.harness.providers.startup_status_for(&cfg.provider),
             active_lens_label: None,
             speech_model: SpeechModel::from_path(&cfg.voice.stt_model_path),
-            speech_installed: SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
+            speech_installed: std::path::Path::new(&cfg.voice.stt_model_path).is_file(),
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
             details: false,
             settings_page: 0,
-            update_status: "Automatic updates enabled".into(),
+            update_status: crate::updates::initial_status(),
+            available_update: None,
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -329,14 +331,15 @@ impl CompanionState {
             network_summary: Some("Online · 24 ms".into()),
             cli_startup: None,
             active_lens_label: None,
-            speech_model: SpeechModel::Moonshine,
+            speech_model: SpeechModel::Nemotron,
             speech_installed: true,
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
             details: false,
             settings_page: 0,
-            update_status: "Automatic updates enabled".into(),
+            update_status: crate::updates::initial_status(),
+            available_update: None,
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -356,7 +359,7 @@ impl CompanionState {
                 running: false,
                 step: 2,
                 goal: "open youtube and go to mrbeast".into(),
-                status_text: "Ready · Moonshine Medium Streaming · Alt+Shift+Space".into(),
+                status_text: "Ready · Nemotron Speech English · Alt+Shift+Space".into(),
                 last_run_id: None,
                 thinking_text: "Open MrBeast channel videos directly via fast-path URL.".into(),
                 tool_text: "Opening youtube.com/@MrBeast (485ms)".into(),
@@ -369,7 +372,7 @@ impl CompanionState {
                 ready: true,
                 listening: true,
                 mic_name: "Microphone (Brio 105)".into(),
-                backend_label: "Moonshine Medium Streaming (0.6.0)".into(),
+                backend_label: "Nemotron Speech English · Vulkan GPU (transcribe.cpp 0.6.0)".into(),
                 partial_transcript: String::new(),
                 last_heard: "open youtube and go to mrbeast".into(),
                 rms_level: 0.012,
@@ -391,7 +394,7 @@ impl CompanionState {
                     installed: true,
                     signed_in: Some(true),
                     account_email: None,
-                    executable_path: Some(r"C:\Users\alish\AppData\Local\agy\bin\agy.EXE".into()),
+                    executable_path: Some(r"%LOCALAPPDATA%\agy\bin\agy.EXE".into()),
                     protocol: "acp-stdio (warm)".into(),
                     login_command: "agy acp --login".into(),
                     supports_effort: true,
@@ -428,7 +431,7 @@ impl CompanionState {
                     installed: true,
                     signed_in: Some(true),
                     account_email: None,
-                    executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\codex.cmd".into()),
+                    executable_path: Some(r"%APPDATA%\npm\codex.cmd".into()),
                     protocol: "codex exec".into(),
                     login_command: "codex login".into(),
                     supports_effort: true,
@@ -451,7 +454,7 @@ impl CompanionState {
                     installed: true,
                     signed_in: Some(true),
                     account_email: None,
-                    executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\claude.cmd".into()),
+                    executable_path: Some(r"%APPDATA%\npm\claude.cmd".into()),
                     protocol: "stream-json".into(),
                     login_command: "claude auth login".into(),
                     supports_effort: true,
@@ -497,7 +500,7 @@ impl CompanionState {
         let prior = self.runs.last().map(|r| r.run_id.clone());
         self.live_status = deps.harness.status();
         self.voice_ui = deps.voice.ui_state();
-        self.runs = deps.harness.traces.runs();
+        deps.harness.traces.sync_runs(&mut self.runs);
         self.cli_startup = deps
             .harness
             .providers
@@ -565,7 +568,7 @@ impl CompanionState {
 
     fn connect_provider(&mut self, kind: ProviderKind, installed: bool, logout: bool) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
-        if self.connecting.is_some() || deps.harness.status().running { return; }
+        if self.connecting.is_some() || deps.harness.is_running() { return; }
         if logout && self.signout_confirm.as_ref() != Some(&kind) {
             self.signout_confirm = Some(kind.clone());
             self.connection_note = Some(if self.cfg_snapshot.account(&kind).is_none() {
@@ -617,29 +620,48 @@ impl CompanionState {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.checking { return; }
         self.checking = true;
+        let requested = self.available_update.clone();
         deps.runtime.spawn(async move {
-            let result = crate::updates::check().await;
+            let result = crate::updates::check(requested).await;
             handle.update(move |s, _| {
                 s.checking = false;
-                s.update_status = result.unwrap_or_else(|e| format!("Check failed · {e}"));
+                match result {
+                    Ok(crate::updates::Update::Available(next)) => {
+                        s.update_status = format!("Upstream version {} available", next.version);
+                        s.available_update = Some(next);
+                    }
+                    Ok(crate::updates::Update::Status(message)) => {
+                        s.available_update = None;
+                        s.update_status = message;
+                    }
+                    Err(e) => {
+                        s.available_update = None;
+                        s.update_status = format!("Update check failed · {e}");
+                    }
+                }
             });
         });
     }
 
     fn restart_for_update(&mut self) {
         if let (Some(deps), Some(app)) = (&self.deps, &self.app_handle) {
-            if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() {return;}
+            if deps.harness.is_running() || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() {return;}
             crate::updates::restart();
             app.quit();
         }
     }
 
-    /// Switch the recognition language. A model that is not on disk yet only offers its download.
+    /// Offer a download for an uninstalled selection without replacing the active recognizer.
     fn choose_speech_model(&mut self, model: SpeechModel) {
         if self.installing.is_some() || model == self.speech_model { return; }
         self.speech_model = model;
         self.setup_error = None;
-        let path = model.installed_path();
+        let configured = &self.cfg_snapshot.voice.stt_model_path;
+        let path = if SpeechModel::from_path(configured) == model && std::path::Path::new(configured).is_file() {
+            Some(configured.clone())
+        } else {
+            model.installed_path()
+        };
         self.speech_installed = path.is_some();
         if let Some(path) = path {
             self.cfg_snapshot.voice.stt_model_path = path;
@@ -654,6 +676,7 @@ impl CompanionState {
         self.commit_config(true);
         if let Some(d) = &self.deps {
             d.voice.reload(self.cfg_snapshot.voice.clone());
+            self.voice_ui.ready = false;
             self.voice_ui.last_error = None;
             self.voice_ui.backend_label = format!("Loading {label}…");
         }
@@ -663,8 +686,7 @@ impl CompanionState {
     fn install_voice(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.installing.is_some() { return; }
-        let runtime_ready = std::path::Path::new(&self.cfg_snapshot.voice.transcribe_dll_path).is_file()
-            && std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path).is_file();
+        let runtime_ready = crate::install::runtime_ready(&self.cfg_snapshot.voice);
         self.installing = Some(0);
         self.setup_error = None;
         let model = self.speech_model;
@@ -775,7 +797,10 @@ impl CompanionState {
             return;
         }
         if let Some(ref deps) = self.deps {
-            deps.voice.toggle_listening();
+            if deps.voice.toggle_listening() {
+                // Start the same coalesced readiness check as the keyboard shortcut.
+                deps.hub.send(SteerEvent::prepare_session(""));
+            }
             crate::notch::wake();
             self.voice_ui = deps.voice.ui_state();
         }
@@ -877,11 +902,20 @@ impl CompanionState {
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
 
         if let Some(ref deps) = self.deps {
-            let account = self.cfg_snapshot.account_id(&self.cfg_snapshot.provider);
-            deps.harness
-                .providers
-                .for_account(account)
-                .invalidate_readiness(&self.cfg_snapshot.provider);
+            // A voice, hotkey or display preference does not change the provider.
+            // Keep a valid acknowledgement only for the same account and model.
+            let changed = {
+                let old = deps.config.read();
+                let key = |cfg: &AppConfig| deps.harness.providers
+                    .for_account(cfg.account_id(&cfg.provider))
+                    .readiness_key(&cfg.provider, cfg.api(), &cfg.model, cfg.reasoning_effort);
+                key(&old) != key(&self.cfg_snapshot)
+            };
+            if changed {
+                let account = self.cfg_snapshot.account_id(&self.cfg_snapshot.provider);
+                deps.harness.providers.for_account(account)
+                    .invalidate_readiness(&self.cfg_snapshot.provider);
+            }
             *deps.config.write() = self.cfg_snapshot.clone();
             crate::notch::wake();
         }
@@ -1163,7 +1197,7 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
             .justify_between()
             .gap(12.0)
             .child(
-                text(format!("Installing {model} STT · {p}%"))
+                text(format!("Installing {model} · {p}%"))
                     .font(inter_style(12.0, 500.0).lh(15.0))
                     .color(text_primary()),
             )
@@ -1196,8 +1230,8 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                         text(
                             s.setup_error
                                 .clone()
-                                .unwrap_or_else(|| format!("{} speech recognition on this PC ({} MB).",
-                                    s.speech_model.languages(), crate::install::download_mb(s.speech_model, true))),
+                                .unwrap_or_else(|| format!("{} speech recognition on this PC · {} MiB model",
+                                    s.speech_model.languages(), crate::install::download_mib(s.speech_model, true))),
                         )
                         .font(inter_style(11.5, 400.0).lh(15.0))
                         .color(text_muted())
@@ -1353,7 +1387,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
             let dot = if run.success.is_none() { text_primary() } else { text_dim() };
             let commands = run.events.iter().filter(|e| e.kind == TraceEventKind::RunStarted).count();
             let meta = if commands > 1 {
-                format!("{commands} commands  ·  {:.1} s", run.total_ms.unwrap_or(0) as f64 / 1000.)
+                format!("{commands} commands  ·  {:.1} s total", run.total_ms.unwrap_or(0) as f64 / 1000.)
             } else {
                 format!("{}  ·  {:.1} s", short_model(&run.model), run.total_ms.unwrap_or(0) as f64 / 1000.)
             };
@@ -1606,6 +1640,22 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
         else if !s.voice_ui.partial_transcript.is_empty() { Some(&s.voice_ui.partial_transcript) }
         else { s.toast.as_ref() };
     let mut panel = col().w_full().px(24.).pb(22.).pt(10.).gap(10.);
+    if let Some(provider) = s.providers.iter().find(|p| {
+        !s.discovering_providers && p.kind == s.cfg_snapshot.provider && !p.kind.is_byok() && !p.installed
+    }) {
+        panel = panel.child(
+            row().w_full().px(12.).py(8.).gap(8.).items_center()
+                .fill(bg_elevated()).radius(10.).border(1., border_strong())
+                .child(text(format!("Couldn’t find {} on this PC.", provider.short_label))
+                    .grow(1.).shrink().min_w(0.).font(inter_style(12., 500.)).color(text_primary()).truncate())
+                .child(Button::new("Choose provider").variant(ButtonVariant::Neutral)
+                    .on_press(|s: &mut CompanionState| {
+                        s.tab = ActiveTab::Models;
+                        s.settings_page = 0;
+                    })
+                    .build(k).key("choose-installed-provider")),
+        );
+    }
     if let Some(ref cli_boot) = s.cli_startup {
         panel = panel.child(
             row()
@@ -1722,18 +1772,40 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
 
     let run_id = run.run_id.clone();
     let json_id = run_id.clone();
-    let state = match run.success { Some(true) => "Completed", Some(false) => "Stopped", None => "Running" };
+    let state = match (run.success, run.metrics.verification_state) {
+        (None, _) => "Running",
+        (_, buadive_core::VerificationState::Uncertain) => "Needs input",
+        (_, buadive_core::VerificationState::Blocked) => "Blocked",
+        (Some(true), _) => "Completed",
+        (Some(false), _) => "Stopped",
+    };
     let is_latest = s.runs.last().is_some_and(|l| l.run_id == run.run_id);
-    let shown_model = if is_latest && run.model != s.cfg_snapshot.model {
+    let shown_model = if run.last_command_ms.is_some() && run.success == Some(true)
+        && run.metrics.model_calls == 0 && run.metrics.readiness_ms.is_none() {
+        "Local".to_string()
+    } else if is_latest && run.model != s.cfg_snapshot.model {
         format!("{} (next: {})", short_model(&run.model), s.cfg_snapshot.model_display_name())
     } else {
         short_model(&run.model)
     };
+    let mut subtitle = format!("{state}   ·   {shown_model}");
+    if run.success.is_some() {
+        if let Some(ms) = run.last_command_ms.or(run.total_ms) {
+            let voice = run.metrics.speech_end_to_dispatch_ms.map(|t| (t, "to action"))
+                .or_else(|| run.metrics.speech_end_to_reply_ms.map(|t| (t, "to reply")));
+            if let Some((elapsed, label)) = voice {
+                subtitle.push_str(&format!("   ·   {:.2} s {label} after speech", elapsed as f64 / 1000.));
+            } else if ms < 100 {
+                subtitle.push_str(&format!("   ·   {ms} ms"));
+            } else {
+                subtitle.push_str(&format!("   ·   {:.2} s", ms as f64 / 1000.));
+            }
+        }
+    }
     let header = row().w_full().px(28.).py(20.).gap(8.).items_center()
         .child(col().grow(1.).shrink().min_w(0.).gap(6.)
             .child(text(run.goal.clone()).font(inter_style(20., 600.).lh(26.)).color(text_primary()).truncate())
-            .child(text(format!("{}   ·   {}   ·   {:.2} s", state, shown_model, run.total_ms.unwrap_or(0) as f64 / 1000.))
-                .font(inter_style(12., 450.)).color(text_dim())))
+            .child(text(subtitle).truncate().font(inter_style(12., 450.)).color(text_dim())))
         .child(Button::new(if s.details {"Summary"} else {"Details"})
             .variant(ButtonVariant::Neutral).on_press(|s: &mut CompanionState| s.details = !s.details).build(k).key("details"))
         .child(Button::new("Copy").icon(&ICON_COPY).variant(ButtonVariant::GhostMuted)
@@ -1944,12 +2016,11 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     if let Some(error) = &s.setup_error {
         panel = panel.child(text(error.clone()).w(440.).wrap().color(text_muted()));
     }
-    let runtime_ready = std::path::Path::new(&s.cfg_snapshot.voice.transcribe_dll_path).is_file()
-        && std::path::Path::new(&s.cfg_snapshot.voice.vad_model_path).is_file();
+    let runtime_ready = crate::install::runtime_ready(&s.cfg_snapshot.voice);
     let label = if s.setup_error.is_some() {
         format!("Retry {model} download")
     } else {
-        format!("Install {model}  ·  {} MB", crate::install::download_mb(s.speech_model, runtime_ready))
+        format!("Install {model}  ·  {} MiB", crate::install::download_mib(s.speech_model, runtime_ready))
     };
     panel.child(Button::new(&label)
         .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
@@ -2326,7 +2397,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             .gap(8.0)
                             .items_center()
                             .child(pill_badge(
-                                if s.voice_ui.listening { "ALWAYS ON" } else { "MUTED" },
+                                if s.voice_ui.listening { "LISTENING" } else { "MUTED" },
                                 if s.voice_ui.listening { text_primary() } else { text_primary() },
                             ))
                             .child(
@@ -2361,40 +2432,45 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             )
             .child(mic_chips)
             .child(
-                row()
+                col()
                     .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
+                    .gap(6.0)
                     .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                text("Speech language")
-                                    .font(inter_style(13.0, 500.0).lh(16.0))
-                                    .color(text_primary()),
-                            )
-                            .child(
-                                text("English uses Moonshine Medium. Russian + English uses GigaAM v4. Both run on this PC.")
-                                    .font(inter_style(11.5, 400.0).lh(15.0))
-                                    .color(text_dim())
-                                    .wrap(),
-                            ),
+                        text("Speech model")
+                            .font(inter_style(13.0, 500.0).lh(16.0))
+                            .color(text_primary()),
                     )
                     .child(
                         SegmentedControl::new(
-                            &SpeechModel::ALL.map(SpeechModel::languages),
+                            &SpeechModel::ALL.map(SpeechModel::label),
                             SpeechModel::ALL.iter().position(|m| *m == s.speech_model),
                         )
                         .key("seg-speech-model")
                         .fit()
                         .on_pick(|s: &mut CompanionState, idx: usize, _| s.choose_speech_model(SpeechModel::ALL[idx]))
                         .build(k),
+                    )
+                    .child(
+                        text("Nemotron streams English speech. Moonshine uses less memory. GigaAM supports Russian and English. All three run on this PC.")
+                            .font(inter_style(11.5, 400.0).lh(15.0))
+                            .color(text_dim())
+                            .wrap(),
                     ),
             )
+            .child(toggle_row(
+                "Prefer GPU for speech",
+                "Use Vulkan for local transcription. If it cannot start, use the CPU.",
+                s.cfg_snapshot.voice.use_vulkan,
+                "sw-speech-gpu",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.use_vulkan = !s.cfg_snapshot.voice.use_vulkan;
+                    s.commit_config(true);
+                    if let Some(deps) = &s.deps {
+                        deps.voice.reload(s.cfg_snapshot.voice.clone());
+                    }
+                },
+                k,
+            ))
             .child(toggle_row(
                 "Listen on startup",
                 "The shortcut toggles listening. Stop cancels the task.",
@@ -2405,6 +2481,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     if s.cfg_snapshot.voice.always_listening {
                         if let Some(ref deps) = s.deps {
                             deps.voice.start_listening();
+                            deps.hub.send(SteerEvent::prepare_session(""));
                         }
                     } else if let Some(ref deps) = s.deps {
                         deps.voice.stop_listening();
@@ -2682,12 +2759,22 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             3 => roster_card,
             4 => {
                 let ready = crate::updates::ready();
+                let portable = !crate::updates::automatic();
+                let available = s.available_update.is_some();
                 let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some();
+                let label = if !s.checking { &s.update_status } else if available { "Downloading and verifying…" } else { "Checking GitHub…" };
+                let button = match (ready, portable, available) {
+                    (true, true, _) => "Install upstream version and restart",
+                    (true, false, _) => "Install and restart",
+                    (false, _, true) => "Download upstream version",
+                    _ => "Check now",
+                };
                 section_card(concat!("BUA Dive  ·  ", env!("CARGO_PKG_VERSION")), col().gap(14.)
-                    .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
+                    .child(field_label(label))
                     .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
+                        else if portable { "Installing opens a separate upstream build. Local optimizations may differ." }
                         else { "Checks every six hours. Installed copies update when you quit." }))
-                    .child(row().child(Button::new(if ready { "Install and restart" } else { "Check now" })
+                    .child(row().child(Button::new(button)
                         .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
                         .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
                         .build(k).key("check-updates"))))
@@ -3283,13 +3370,15 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     }
                 });
             }
-            let updates = ready_handle.clone();
-            ready_deps.runtime.spawn(async move {
-                loop {
-                    updates.update(|s, _| s.check_updates());
-                    tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
-                }
-            });
+            if crate::updates::automatic() {
+                let updates = ready_handle.clone();
+                ready_deps.runtime.spawn(async move {
+                    loop {
+                        updates.update(|s, _| s.check_updates());
+                        tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+                    }
+                });
+            }
             // Reconcile external CLI sign-ins as well as browser callbacks after the login terminal exits.
             let auth_handle = ready_handle.clone();
             let auth_deps = Arc::clone(&ready_deps);
@@ -3298,7 +3387,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     tokio::time::sleep(Duration::from_secs(15)).await;
                     let kind = ProviderKind::Antigravity;
                     let cfg = auth_deps.config.read().clone();
-                    if cfg.provider != kind || auth_deps.harness.status().running { continue; }
+                    if cfg.provider != kind || auth_deps.harness.is_running() { continue; }
                     let id = cfg.account_id(&kind);
                     let fresh = buadive_providers::discovery::discover_provider(kind.clone(), false).await;
                     if fresh.signed_in.is_none() { continue; }
@@ -3320,15 +3409,15 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             });
             // 1. Initial fast CLI probe + automatic background live model discovery
             let probe_handle = ready_handle.clone();
-            let probe_deps = Arc::clone(&ready_deps);
-            probe_deps.runtime.spawn(async move {
-                let quick = probe_all_providers(false).await;
-                probe_handle.update(move |s, _| {
-                    if s.discovery_version != 0 { return; }
-                    s.providers = quick;
-                    s.discovering_providers = false;
-                });
-                let live = probe_all_providers(true).await;
+            let cfg = ready_deps.config.read().clone();
+            ready_deps.runtime.spawn(async move {
+                let live = probe_configured(&cfg, true, Some(|quick| {
+                    probe_handle.update(move |s, _| {
+                        if s.discovery_version != 0 { return; }
+                        s.providers = quick;
+                        s.discovering_providers = false;
+                    });
+                })).await;
                 probe_handle.update(move |s, _| {
                     if s.discovery_version != 0 { return; }
                     s.providers = live;
@@ -3340,9 +3429,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let trace_deps = Arc::clone(&ready_deps);
             let trace_rt = trace_deps.runtime.clone();
             trace_rt.spawn(async move {
-                let mut rx = trace_deps.harness.traces.subscribe();
-                while !matches!(rx.recv().await, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
-                    while rx.try_recv().is_ok() {}
+                let mut rx = trace_deps.harness.traces.subscribe_changes();
+                while rx.changed().await.is_ok() {
                     trace_handle.update(|s, _| s.sync_from_live());
                 }
             });
@@ -3361,7 +3449,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                         pulse_handle.quit();
                         break;
                     }
-                    let running = pulse_deps.harness.status().running;
+                    let running = pulse_deps.harness.is_running();
                     let listening = pulse_deps.voice.is_listening();
                     let open_req = pulse_deps
                         .open_companion_signal
@@ -3370,11 +3458,12 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 
                     if open_req { pulse_handle.open(); }
                     if (running || listening) && !was_active { crate::notch::wake(); }
-                    let pulse_voice = pulse_deps.voice.ui_state();
-                    let next = (pulse_voice.ready, pulse_voice.last_error.clone());
-                    let voice_changed = voice_state.as_ref() != Some(&next);
-                    voice_state = Some(next);
-                    if running || listening || was_active || open_req || voice_changed {
+                    let refresh = running || listening || was_active || open_req;
+                    let previous = if refresh { None } else { voice_state.as_ref() };
+                    if let Some(pulse_voice) = pulse_deps.voice.ui_state_since(previous) {
+                        voice_state = Some((
+                            pulse_voice.ready, pulse_voice.last_error.clone(), pulse_voice.backend_label.clone(),
+                        ));
                         let pulse_deps_status = pulse_deps.harness.status();
                         pulse_handle.update(move |s, _| {
                             s.live_status = pulse_deps_status;

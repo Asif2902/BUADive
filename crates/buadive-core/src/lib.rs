@@ -1,6 +1,7 @@
 pub mod config;
 pub mod memory;
 pub mod network;
+pub mod quick;
 pub mod russian;
 pub mod steer;
 pub mod trace;

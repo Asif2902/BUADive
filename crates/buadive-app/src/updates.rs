@@ -5,8 +5,8 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    path::{Path, PathBuf},
+    sync::{OnceLock, atomic::{AtomicBool, Ordering}},
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
@@ -28,11 +28,38 @@ struct Asset {
     digest: Option<String>,
 }
 
-struct Candidate {
-    version: Version,
+#[derive(Clone)]
+pub struct Candidate {
+    pub version: Version,
     url: String,
     size: u64,
     hash: String,
+}
+
+/// Setup installs to a fixed per-user location. A portable executable can never
+/// be replaced by that installer, so it must not stage releases on every launch.
+fn installed_copy(exe: &Path, target: &Path) -> bool {
+    exe == target || matches!(
+        (exe.canonicalize(), target.canonicalize()),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+pub fn automatic() -> bool {
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(|| match (std::env::current_exe(), package::installed_path()) {
+        (Ok(exe), Ok(target)) => installed_copy(&exe, &target),
+        _ => false,
+    })
+}
+
+pub fn initial_status() -> String {
+    if automatic() { "Automatic updates enabled" } else { "Portable build · Manual updates" }.into()
+}
+
+pub enum Update {
+    Status(String),
+    Available(Candidate),
 }
 fn candidate(rel: Release) -> Result<Option<Candidate>> {
     if rel.draft || rel.prerelease {
@@ -81,35 +108,62 @@ struct Pending {
 static PENDING: parking_lot::Mutex<Option<Pending>> = parking_lot::Mutex::new(None);
 static RESTART: AtomicBool = AtomicBool::new(false);
 
-pub async fn check() -> Result<String> {
+enum Plan {
+    Finish(Update),
+    Download(Candidate),
+}
+
+fn plan(next: Option<Candidate>, automatic: bool) -> Plan {
+    match next {
+        None => Plan::Finish(Update::Status("Up to date".into())),
+        Some(release) if !automatic => Plan::Finish(Update::Available(release)),
+        Some(release) => Plan::Download(release),
+    }
+}
+
+pub async fn check(requested_download: Option<Candidate>) -> Result<Update> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
     if let Some(p) = PENDING.lock().as_ref() {
-        return Ok(format!("Version {} ready", p.version));
+        return Ok(Update::Status(format!("Version {} ready", p.version)));
     }
     let client = reqwest::Client::builder()
         .https_only(true)
         .user_agent(concat!("BUA-Dive/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(120))
         .build()?;
-    let response = client
-        .get(format!(
-            "https://api.github.com/repos/{REPO}/releases/latest"
-        ))
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await?;
-    if response.status() == 404 {
-        return Ok("No public release yet".into());
-    }
-    let Some(next) = candidate(response.error_for_status()?.json().await?)? else {
-        return Ok("Up to date".into());
+    let next = if let Some(explicit) = requested_download {
+        explicit
+    } else {
+        let response = client
+            .get(format!("https://api.github.com/repos/{REPO}/releases/latest"))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        if response.status() == 404 {
+            return Ok(Update::Status("No public release yet".into()));
+        }
+        match plan(candidate(response.error_for_status()?.json().await?)?, automatic()) {
+            Plan::Download(next) => next,
+            Plan::Finish(status) => return Ok(status),
+        }
     };
     let dir = package::installed_path()?.parent().unwrap().join("Updates");
     tokio::fs::create_dir_all(&dir).await?;
-    let file = dir.join(format!("{}.download", std::process::id()));
+    let file = dir.join(format!("{}.download", buadive_core::Uuid::new_v4()));
     let mut response = client.get(next.url).send().await?.error_for_status()?;
-    let mut out = tokio::fs::File::create(&file).await?;
+    // Never publish an interrupted transfer as a ready update.
+    struct PartialFile(Option<PathBuf>);
+    impl Drop for PartialFile {
+        fn drop(&mut self) {
+            if let Some(path) = &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let created = tokio::fs::File::create_new(&file).await?;
+    let mut partial = PartialFile(Some(file.clone()));
+    let mut out = created;
     let mut sha = Sha256::new();
     let mut size = 0;
     while let Some(chunk) = response.chunk().await? {
@@ -130,7 +184,8 @@ pub async fn check() -> Result<String> {
         hash: next.hash,
         version: next.version,
     });
-    Ok(label)
+    partial.0 = None;
+    Ok(Update::Status(label))
 }
 
 pub fn ready() -> bool {
@@ -144,7 +199,7 @@ pub fn finish() -> Result<()> {
         return Ok(());
     };
     let target = package::installed_path()?;
-    let installed = std::env::current_exe()? == target;
+    let installed = automatic();
     let restart = RESTART.load(Ordering::Acquire);
     if !installed && !restart {
         let _ = std::fs::remove_file(next.file);
@@ -181,6 +236,23 @@ fn replace_image(
         }
     }
     Ok(())
+}
+
+#[test]
+fn portable_checks_do_not_stage_unrequested_installs() {
+    let target = Path::new(r"C:\Local\Programs\BUA Dive\buadive.exe");
+    assert!(installed_copy(target, target));
+    assert!(!installed_copy(Path::new(r"C:\Portable\buadive.exe"), target));
+    let next = || Candidate {
+        version: Version::new(99, 0, 0),
+        url: "https://example.test/release".into(),
+        size: 5,
+        hash: "a".repeat(64),
+    };
+    assert!(matches!(plan(Some(next()), false), Plan::Finish(Update::Available(_))));
+    assert!(matches!(plan(Some(next()), true), Plan::Download(_)));
+    assert!(matches!(plan(None, false), Plan::Finish(Update::Status(_))));
+    assert!(matches!(plan(None, true), Plan::Finish(Update::Status(_))));
 }
 
 #[test]

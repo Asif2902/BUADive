@@ -318,20 +318,23 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         loop {
             let ev = match events.recv().await {
                 Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
-                    if !runner.status().running {
+                    if !runner.is_running() {
                         let prep_runner = runner.clone();
                         let prep_cfg = settings.read().clone();
                         tokio::spawn(async move {
-                            prep_runner.prepare_for_activation(&prep_cfg).await;
+                            prep_runner.prepare_for_listening(&prep_cfg).await;
                         });
                     }
                     continue;
                 }
+                // A provisional hold is for an in-flight task. While idle,
+                // wait for the complete correction instead of creating a run.
+                Ok(ev) if ev.signal == SteerSignal::Hold && !ev.is_final => continue,
                 Ok(ev) if ev.is_user_intent() => ev,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 _ => continue,
             };
-            if runner.status().running { continue; }
+            if runner.is_running() { continue; }
             if new_session_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 active_session = None;
             }
@@ -543,8 +546,9 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
         cfg.voice.use_vulkan,
     )?;
     println!(
-        "Loaded {} (transcribe.cpp {}) in {}ms! ABI verified OK.",
+        "Loaded {} on {} (transcribe.cpp {}) in {}ms! ABI verified OK.",
         eng.model_label(),
+        eng.backend_label(),
         eng.version(),
         started.elapsed().as_millis()
     );
@@ -604,7 +608,7 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
                     delta,
                     word_count,
                     is_initial,
-                } = steerer.on_partial(&text, false)
+                } = steerer.on_partial_adaptive(&text, false).0
                 {
                     println!(
                         "  >>> [3-WORD STEER {} | {} words]: full=\"{}\" | new=\"{}\"",

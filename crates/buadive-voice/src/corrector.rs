@@ -1,5 +1,6 @@
 use parking_lot::RwLock;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Default)]
 pub struct CorrectionContext {
@@ -29,7 +30,18 @@ impl CorrectionOutcome {
 /// messages, recipients, or credentials.
 #[derive(Clone, Default)]
 pub struct ContextSpeechCorrector {
-    ctx: Arc<RwLock<CorrectionContext>>,
+    ctx: Arc<RwLock<ContextState>>,
+}
+
+#[derive(Default)]
+struct ContextState {
+    source: CorrectionContext,
+    vocabulary: OnceLock<Arc<[Candidate]>>,
+}
+
+struct Candidate {
+    original: String,
+    lower: String,
 }
 
 const BUILTIN_HOMOPHONES: &[(&str, &str)] = &[
@@ -77,17 +89,22 @@ impl ContextSpeechCorrector {
     }
 
     pub fn update_context(&self, ctx: CorrectionContext) {
-        *self.ctx.write() = ctx;
+        *self.ctx.write() = ContextState { source: ctx, ..Default::default() };
     }
 
     pub fn set_visible_labels(&self, window_title: impl Into<String>, labels: Vec<String>) {
         let mut guard = self.ctx.write();
-        guard.active_window_title = window_title.into();
-        guard.visible_labels = labels;
+        guard.source.active_window_title = window_title.into();
+        if guard.source.visible_labels != labels {
+            guard.source.visible_labels = labels;
+            guard.vocabulary.take();
+        }
     }
 
     pub fn set_installed_apps(&self, apps: Vec<String>) {
-        self.ctx.write().installed_apps = apps;
+        let mut guard = self.ctx.write();
+        guard.source.installed_apps = apps;
+        guard.vocabulary.take();
     }
 
     pub fn correct(&self, raw: &str) -> CorrectionOutcome {
@@ -105,9 +122,11 @@ impl ContextSpeechCorrector {
         if ["password", "passcode", "api key", "secret", "otp", "pin code", "verification code"]
             .iter()
             .any(|kw| low_full.contains(kw))
-            || ["пароль", "пин-код", "код подтверждения", "секретный код"]
-                .iter()
-                .any(|kw| original.to_lowercase().contains(kw))
+            || (!original.is_ascii() && {
+                let lower = original.to_lowercase();
+                ["пароль", "пин-код", "код подтверждения", "секретный код"]
+                    .iter().any(|kw| lower.contains(kw))
+            })
         {
             return CorrectionOutcome {
                 raw_transcript: original.clone(),
@@ -131,16 +150,16 @@ impl ContextSpeechCorrector {
         }
 
         // 1. Approved technical/brand homophone normalization on word boundaries
-        for &(from, to) in BUILTIN_HOMOPHONES {
-            if let Some(updated) = replace_phrase_ci(&working, from, to) {
-                applied.push((from.to_string(), to.to_string()));
-                working = updated;
-            }
-        }
+        apply_phrases(&mut working, BUILTIN_HOMOPHONES, &mut applied);
 
         // 2. Context-aware fuzzy matching against visible UIA labels / active window / custom vocab
-        let ctx_snapshot = self.ctx.read().clone();
-        let candidates = build_context_vocabulary(&ctx_snapshot);
+        // Several partial transcripts usually share one screen. Build once on
+        // demand and release the lock before scanning any candidate words.
+        let (candidates, window_title) = {
+            let ctx = self.ctx.read();
+            let vocab = ctx.vocabulary.get_or_init(|| build_context_vocabulary(&ctx.source));
+            (Arc::clone(vocab), ctx.source.active_window_title.clone())
+        };
         if !candidates.is_empty() {
             working = apply_context_vocab(&working, &candidates, &mut applied);
         }
@@ -148,7 +167,7 @@ impl ContextSpeechCorrector {
         // 3. Surgical unquoted ASR phonetic repairs in diagram/label tails (never inside quotes!)
         let mut tail = protected_part.to_string();
         if !protected_part.is_empty() && !has_quote_before(&spaced, protected_start) {
-            for &(from, to) in &[
+            apply_phrases(&mut tail, &[
                 ("say and draw a pic", "say Anthropic"),
                 ("say an tropic", "say Anthropic"),
                 ("say and tropic", "say Anthropic"),
@@ -156,13 +175,8 @@ impl ContextSpeechCorrector {
                 ("label and draw a pic", "label Anthropic"),
                 ("xcalidraw", "Excalidraw"),
                 ("xkly draw", "Excalidraw"),
-            ] {
-                if let Some(updated) = replace_phrase_ci(&tail, from, to) {
-                    applied.push((from.to_string(), to.to_string()));
-                    tail = updated;
-                }
-            }
-            let win_low = ctx_snapshot.active_window_title.to_ascii_lowercase();
+            ], &mut applied);
+            let win_low = window_title.to_ascii_lowercase();
             let is_canvas = ["excalidraw", "paint", "figma", "miro", "whiteboard", "tldraw"]
                 .iter()
                 .any(|w| win_low.contains(w))
@@ -170,17 +184,12 @@ impl ContextSpeechCorrector {
                 || low_full.contains("circle")
                 || low_full.contains("rectangle");
             if is_canvas {
-                for &(from, to) in &[
+                apply_phrases(&mut tail, &[
                     ("joined with a nine", "joined with a line"),
                     ("connected with a nine", "connected with a line"),
                     ("connect them with a nine", "connect them with a line"),
                     ("draw a nine", "draw a line"),
-                ] {
-                    if let Some(updated) = replace_phrase_ci(&tail, from, to) {
-                        applied.push((from.to_string(), to.to_string()));
-                        tail = updated;
-                    }
-                }
+                ], &mut applied);
             }
         }
 
@@ -310,9 +319,21 @@ fn find_word_boundary_marker(low: &str, marker: &str) -> Option<usize> {
     None
 }
 
-fn replace_phrase_ci(text: &str, needle_low: &str, replacement: &str) -> Option<String> {
-    let low = text.to_ascii_lowercase();
-    let mut result = String::with_capacity(text.len());
+fn apply_phrases(text: &mut String, rules: &[(&str, &str)], applied: &mut Vec<(String, String)>) {
+    // Most transcripts match very few rules. Reuse the lowercase text until a
+    // replacement changes it, preserving the order of cascading substitutions.
+    let mut low = text.to_ascii_lowercase();
+    for &(from, to) in rules {
+        if let Some(updated) = replace_phrase_ci(text, &low, from, to) {
+            applied.push((from.to_owned(), to.to_owned()));
+            low = updated.to_ascii_lowercase();
+            *text = updated;
+        }
+    }
+}
+
+fn replace_phrase_ci(text: &str, low: &str, needle_low: &str, replacement: &str) -> Option<String> {
+    let mut result = String::new();
     let mut cursor = 0usize;
     let mut changed = false;
 
@@ -349,8 +370,9 @@ fn replace_phrase_ci(text: &str, needle_low: &str, replacement: &str) -> Option<
     Some(result)
 }
 
-fn build_context_vocabulary(ctx: &CorrectionContext) -> Vec<String> {
+fn build_context_vocabulary(ctx: &CorrectionContext) -> Arc<[Candidate]> {
     let mut vocab = Vec::new();
+    let mut seen = HashSet::new();
     for src in ctx
         .custom_vocabulary
         .iter()
@@ -358,70 +380,58 @@ fn build_context_vocabulary(ctx: &CorrectionContext) -> Vec<String> {
         .chain(ctx.visible_labels.iter())
     {
         let clean = src.trim();
-        if clean.len() >= 5 && clean.len() <= 32 && clean.split_whitespace().count() <= 2 {
-            if !vocab.iter().any(|v: &String| v.eq_ignore_ascii_case(clean)) {
-                vocab.push(clean.to_string());
+        if (6..=32).contains(&clean.len()) && !clean.contains(char::is_whitespace) {
+            let lower = clean.to_ascii_lowercase();
+            if seen.insert(lower.clone()) {
+                vocab.push(Candidate { original: clean.to_owned(), lower });
             }
         }
     }
-    vocab
+    vocab.into()
+}
+
+fn unique_correction<'a>(word: &str, vocab: &'a [Candidate]) -> Option<&'a str> {
+    // One edit apart is often just another Russian word form ("окна" / "окно").
+    if word.len() < 6 || !word.is_ascii() {
+        return None;
+    }
+    let low = word.to_ascii_lowercase();
+    if is_common_english_word(&low) {
+        return None;
+    }
+    let mut best = None;
+    for cand in vocab {
+        if cand.lower == low {
+            return None;
+        }
+        if cand.lower.as_bytes().first() == low.as_bytes().first() && one_edit_apart(&low, &cand.lower) {
+            if best.is_some() {
+                return None;
+            }
+            best = Some(cand.original.as_str());
+        }
+    }
+    best
 }
 
 fn apply_context_vocab(
     text: &str,
-    vocab: &[String],
+    vocab: &[Candidate],
     applied: &mut Vec<(String, String)>,
 ) -> String {
-    // Only consider single-word fuzzy replacements for tokens >= 6 chars with edit distance == 1
-    // (tight precision so normal English verbs/nouns are never corrupted!).
-    let single_vocab: Vec<&str> = vocab
-        .iter()
-        .map(String::as_str)
-        .filter(|v| !v.contains(char::is_whitespace) && v.len() >= 6)
-        .collect();
-    if single_vocab.is_empty() {
-        return text.to_string();
-    }
-
-    let mut tokens: Vec<String> = text.split_whitespace().map(str::to_string).collect();
-    for tok in &mut tokens {
-        let trimmed = tok.trim_matches(|c: char| !c.is_alphanumeric());
-        // One edit apart is often just another Russian word form ("окна" / "окно").
-        if trimmed.len() < 6 || !trimmed.is_ascii() {
-            continue;
+    let mut joined = String::with_capacity(text.len());
+    for token in text.split_whitespace() {
+        if !joined.is_empty() {
+            joined.push(' ');
         }
-        let low = trimmed.to_ascii_lowercase();
-        if is_common_english_word(&low) {
-            continue;
-        }
-        let mut best: Option<(&str, usize)> = None;
-        let mut ambiguous = false;
-        for &cand in &single_vocab {
-            let clow = cand.to_ascii_lowercase();
-            if clow == low {
-                best = None;
-                break;
-            }
-            if clow.as_bytes().first() != low.as_bytes().first() {
-                continue;
-            }
-            let d = levenshtein(&low, &clow);
-            if d == 1 {
-                if best.is_some() {
-                    ambiguous = true;
-                } else {
-                    best = Some((cand, d));
-                }
-            }
-        }
-        if !ambiguous {
-            if let Some((cand, _)) = best {
-                applied.push((trimmed.to_string(), cand.to_string()));
-                *tok = tok.replacen(trimmed, cand, 1);
-            }
+        let word = token.trim_matches(|c: char| !c.is_alphanumeric());
+        if let Some(correction) = unique_correction(word, vocab) {
+            applied.push((word.to_owned(), correction.to_owned()));
+            joined.push_str(&token.replacen(word, correction, 1));
+        } else {
+            joined.push_str(token);
         }
     }
-    let mut joined = tokens.join(" ");
     // Dictated text follows directly. Without this space "type hello" becomes "typehello".
     if text.ends_with(char::is_whitespace) {
         joined.push(' ');
@@ -438,20 +448,18 @@ fn is_common_english_word(w: &str) -> bool {
     )
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut curr = vec![0usize; b.len() + 1];
-    for (i, &ca) in a.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+// After the first mismatch only a single insertion, deletion or substitution
+// is allowed. Compare UTF-8 suffixes directly instead of allocating a matrix.
+fn one_edit_apart(a: &str, b: &str) -> bool {
+    let (mut a, mut b) = (a.chars(), b.chars());
+    loop {
+        let (left, right) = (a.as_str(), b.as_str());
+        match (a.next(), b.next()) {
+            (None, None) => return false,
+            (Some(x), Some(y)) if x == y => continue,
+            _ => return a.as_str() == b.as_str() || left == b.as_str() || a.as_str() == right,
         }
-        std::mem::swap(&mut prev, &mut curr);
     }
-    prev[b.len()]
 }
 
 #[cfg(test)]
@@ -505,6 +513,37 @@ mod tests {
         let out = corr.correct("Open Blendar");
         assert_eq!(out.corrected, "Open Blender");
         assert_eq!(out.raw_transcript, "Open Blendar");
+    }
+
+    #[test]
+    fn vocabulary_refreshes_without_changing_ambiguity_or_priority() {
+        let corr = ContextSpeechCorrector::new();
+        corr.set_installed_apps(vec!["Blender".into(), "BLENDER".into()]);
+        assert_eq!(corr.correct("Open Blendar").corrected, "Open Blender");
+        corr.set_visible_labels("Menu", vec!["Blendor".into()]);
+        assert_eq!(corr.correct("Open Blendar").corrected, "Open Blendar");
+        corr.set_visible_labels("Elsewhere", vec![]);
+        assert_eq!(corr.correct("Open Blendar").corrected, "Open Blender");
+        corr.set_installed_apps(vec![]);
+        assert_eq!(corr.correct("Open Blendar").corrected, "Open Blendar");
+        corr.update_context(CorrectionContext {
+            installed_apps: vec!["BLENDER".into()],
+            custom_vocabulary: vec!["Blender".into()],
+            ..Default::default()
+        });
+        assert_eq!(corr.correct("Open Blendar").corrected, "Open Blender");
+        assert_eq!(corr.correct("type Blendar").corrected, "type Blendar");
+    }
+
+    #[test]
+    fn single_edit_uses_characters_and_rejects_transpositions() {
+        for (a, b) in [("a", ""), ("open", "opens"),
+                       ("color", "colour"), ("cafe", "café"), ("abcdef", "abdef")] {
+            assert!(one_edit_apart(a, b) && one_edit_apart(b, a));
+        }
+        for (a, b) in [("same", "same"), ("ab", "ba"), ("", "ab"), ("café", "coffee")] {
+            assert!(!one_edit_apart(a, b) && !one_edit_apart(b, a));
+        }
     }
 
     #[test]

@@ -103,7 +103,9 @@ pub enum FailureDiagnosis {
     ProviderTimeout,
     QuotaExceeded,
     AuthRequired,
+    MissingCli,
     InvalidModel,
+    ProviderError,
     TransportError,
 }
 
@@ -126,6 +128,11 @@ pub fn diagnose_slow_turn(elapsed_ms: u64, model_label: &str, net: &NetworkSnaps
     }
 }
 
+/// A local executable lookup failed before any connection was attempted.
+pub fn missing_provider_cli(raw: &str) -> bool {
+    raw.starts_with("CLI '") && raw.ends_with("' not found in PATH")
+}
+
 /// Distinguishes quota, auth, invalid model, offline internet, weak internet, provider timeout,
 /// and endpoint transport errors so users always get an accurate recovery message.
 pub fn diagnose_provider_error(
@@ -134,6 +141,12 @@ pub fn diagnose_provider_error(
     provider_name: &str,
     net: &NetworkSnapshot,
 ) -> (FailureDiagnosis, String) {
+    if missing_provider_cli(raw) {
+        return (
+            FailureDiagnosis::MissingCli,
+            format!("Couldn’t find {provider_name} on this PC. Choose an available provider in Settings → Model or install its CLI."),
+        );
+    }
     if let Some(quota_msg) = detect_quota_or_rate_limit(raw, provider_name) {
         return (FailureDiagnosis::QuotaExceeded, quota_msg);
     }
@@ -169,11 +182,11 @@ pub fn diagnose_provider_error(
         "unknown model",
         "invalid model",
         "unsupported model",
-        "does not exist",
+        "model_not_found",
         "no model selected",
     ]
     .iter()
-    .any(|e| low.contains(e))
+    .any(|e| low.contains(e)) || (low.contains("model") && low.contains("does not exist"))
     {
         return (
             FailureDiagnosis::InvalidModel,
@@ -248,8 +261,8 @@ pub fn diagnose_provider_error(
     }
 
     (
-        FailureDiagnosis::InvalidModel,
-        format!("{model_label} unavailable. Choose a working model in Settings."),
+        FailureDiagnosis::ProviderError,
+        format!("{provider_name} couldn’t finish the request. Try again."),
     )
 }
 
@@ -464,6 +477,11 @@ mod tests {
 
     #[test]
     fn provider_error_diagnosis_separates_quota_auth_offline_and_provider_timeout() {
+        let (kind, msg) = diagnose_provider_error(
+            "CLI 'kiro-cli' not found in PATH", "Auto", "Kiro", &NetworkSnapshot::default(),
+        );
+        assert_eq!(kind, FailureDiagnosis::MissingCli);
+        assert!(msg.contains("Kiro") && msg.contains("Settings"));
         let healthy = NetworkSnapshot {
             status: NetworkStatus::Healthy { rtt_ms: 28 },
             ..Default::default()
@@ -549,6 +567,19 @@ mod tests {
             &offline,
         );
         assert_eq!(kind, FailureDiagnosis::Offline);
+    }
+
+    #[test]
+    fn a_failed_turn_does_not_mean_the_selected_model_is_invalid() {
+        let net = NetworkSnapshot::default();
+        for raw in ["thread does not exist", "turn already in progress", "unexpected provider reply: private detail"] {
+            let (kind, msg) = diagnose_provider_error(raw, "Test model", "Codex", &net);
+            assert_eq!(kind, FailureDiagnosis::ProviderError);
+            assert!(!msg.contains("Settings") && !msg.contains("private detail"));
+        }
+        for raw in ["model_not_found", "The model test does not exist", "invalid model"] {
+            assert_eq!(diagnose_provider_error(raw, "Test model", "Codex", &net).0, FailureDiagnosis::InvalidModel);
+        }
     }
 
     #[tokio::test]

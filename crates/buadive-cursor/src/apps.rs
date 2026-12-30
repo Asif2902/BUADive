@@ -90,12 +90,16 @@ impl AppCatalog {
         }
 
         let mut list: Vec<InstalledApp> = map.into_values().collect();
-        list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        list.sort_by_cached_key(|app| app.name.to_ascii_lowercase());
         *self.apps.write() = list;
     }
 
     fn index_start_apps_uwp(&self) {
-        let output = Command::new("powershell")
+        use std::os::windows::process::CommandExt;
+        let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from)
+            .filter(|path| path.is_absolute()) else { return };
+        let output = Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -138,7 +142,7 @@ impl AppCatalog {
                 });
             }
         }
-        guard.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        guard.sort_by_cached_key(|app| app.name.to_ascii_lowercase());
     }
 
     pub fn search(&self, query: Option<&str>, limit: usize) -> Vec<InstalledApp> {

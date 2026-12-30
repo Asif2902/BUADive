@@ -2,6 +2,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[cfg(windows)]
+mod protected_key;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
@@ -252,6 +255,8 @@ pub struct VoiceConfig {
     pub steer_word_stride: usize,
     pub vad_silence_ms: u64,
     pub n_threads: i32,
+    /// Prefer Vulkan for local recognition. The worker retries on CPU if GPU initialization fails.
+    #[serde(default = "default_true")]
     pub use_vulkan: bool,
     /// Context-aware phonetic normalization for app names & visible controls (never rewrites quoted/dictated text)
     #[serde(default = "default_true")]
@@ -267,47 +272,49 @@ pub struct VoiceConfig {
     pub feedback_mode: VoiceFeedbackMode,
 }
 
+fn absolute_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from).filter(|dir| dir.is_absolute())
+}
+
+fn voice_runtime(pack: &std::path::Path, handy: &std::path::Path) -> PathBuf {
+    let dirs = [pack, handy];
+    // Prefer a complete install, then preserve support for transcription-only
+    // setups that rely on the built-in voice activity detector.
+    dirs.into_iter().find(|dir| {
+        ["transcribe.dll", "onnxruntime.dll", "silero_vad.onnx"]
+            .iter().all(|name| dir.join(name).is_file())
+    }).or_else(|| dirs.into_iter().find(|dir| dir.join("transcribe.dll").is_file()))
+        .unwrap_or(pack).to_owned()
+}
+
 impl Default for VoiceConfig {
     fn default() -> Self {
-        let local_app_data = std::env::var("LOCALAPPDATA")
-            .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
-        let pack = PathBuf::from(&local_app_data).join(r"BUADive-Computer\voice-0.6");
-        let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
-        let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
-        let vad = pack.join("silero_vad.onnx");
-        let dll = pack.join("transcribe.dll");
-        let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
-        let installed = pack_runtime && (moonshine_pack.is_file() || legacy_model.is_file());
-        let candidates = [
-            r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            format!(r"{local_app_data}\Handy\transcribe.dll"),
-        ];
-        let transcribe_dll_path = candidates
-            .iter()
-            .find(|p| std::path::Path::new(p).is_file())
-            .cloned()
-            .unwrap_or_else(|| candidates[2].clone());
-        let stt_model_path = if let Some(ms) = find_moonshine_medium() {
-            ms
-        } else if let Some(q8) = find_handy_q8_nemotron() {
-            q8
-        } else if installed && legacy_model.is_file() {
-            legacy_model.to_string_lossy().into_owned()
-        } else {
-            r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf".to_string()
+        // Never probe another user's development environment or a relative DLL path.
+        let local = absolute_dir("LOCALAPPDATA");
+        let pack = local.as_ref().map(|dir| dir.join(r"BUADive-Computer\voice-0.6"));
+        let runtime = pack.as_ref().zip(local.as_ref())
+            .map(|(pack, base)| voice_runtime(pack, &base.join("Handy")));
+        let path_in = |dir: Option<&PathBuf>, name: &str| {
+            dir.map(|d| d.join(name).to_string_lossy().into_owned()).unwrap_or_default()
         };
+        let stt_model_path = SpeechModel::Nemotron.installed_path()
+            .or_else(find_moonshine_medium)
+            .or_else(find_handy_q8_nemotron)
+            .or_else(|| pack.as_ref().map(|dir| dir.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf"))
+                .filter(|path| path.is_file()).map(|p| p.to_string_lossy().into_owned()))
+            .or_else(|| SpeechModel::GigaAm.installed_path())
+            .unwrap_or_else(|| path_in(pack.as_ref(), SpeechModel::default().file_name()));
         Self {
             enabled: true,
             always_listening: false,
             input_device: None,
-            transcribe_dll_path: if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
+            transcribe_dll_path: path_in(runtime.as_ref(), "transcribe.dll"),
             stt_model_path,
-            vad_model_path: if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
+            vad_model_path: path_in(runtime.as_ref(), "silero_vad.onnx"),
             steer_word_stride: 3,
             vad_silence_ms: 780,
             n_threads: 4,
-            use_vulkan: false,
+            use_vulkan: true,
             contextual_correction: true,
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
@@ -316,24 +323,50 @@ impl Default for VoiceConfig {
     }
 }
 
+impl VoiceConfig {
+    // Old installs sometimes saved an absolute path to another machine's
+    // Nemotron 3.5 cache. A working path always wins over model discovery.
+    fn recover_missing_legacy_model(&mut self) {
+        let path = std::path::Path::new(&self.stt_model_path);
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("nemotron-3.5-asr-streaming") || path.is_file() {
+            return;
+        }
+        if let Some(replacement) = SpeechModel::Nemotron.installed_path()
+            .or_else(find_handy_q8_nemotron)
+            .or_else(find_moonshine_medium)
+        {
+            self.stt_model_path = replacement;
+        }
+    }
+}
+
 /// Speech models offered in Settings. The configured `stt_model_path` decides which one is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpeechModel {
     #[default]
+    Nemotron,
     Moonshine,
     GigaAm,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 2] = [Self::Moonshine, Self::GigaAm];
+    pub const ALL: [Self; 3] = [Self::Nemotron, Self::Moonshine, Self::GigaAm];
 
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
-        if name.contains("gigaam") { Self::GigaAm } else { Self::Moonshine }
+        if name.contains("nemotron") {
+            Self::Nemotron
+        } else if name.contains("gigaam") {
+            Self::GigaAm
+        } else {
+            Self::Moonshine
+        }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Nemotron => "Nemotron",
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
         }
@@ -341,13 +374,14 @@ impl SpeechModel {
 
     pub fn languages(self) -> &'static str {
         match self {
-            Self::Moonshine => "English",
+            Self::Nemotron | Self::Moonshine => "English",
             Self::GigaAm => "Russian + English",
         }
     }
 
     pub fn file_name(self) -> &'static str {
         match self {
+            Self::Nemotron => "nemotron-speech-streaming-en-0.6b-Q8_0.gguf",
             Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
         }
@@ -357,7 +391,7 @@ impl SpeechModel {
         if self == Self::Moonshine {
             return find_moonshine_medium();
         }
-        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("BUADive-Computer");
+        let base = absolute_dir("LOCALAPPDATA")?.join("BUADive-Computer");
         ["models", "voice-0.6"]
             .iter()
             .map(|dir| base.join(dir).join(self.file_name()))
@@ -367,8 +401,8 @@ impl SpeechModel {
 }
 
 pub fn find_moonshine_medium() -> Option<String> {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(local).join("BUADive-Computer");
+    if let Some(local) = absolute_dir("LOCALAPPDATA") {
+        let base = local.join("BUADive-Computer");
         for rel in [
             r"models\moonshine-streaming-medium-Q8_0.gguf",
             r"voice-0.6\moonshine-streaming-medium-Q8_0.gguf",
@@ -380,8 +414,7 @@ pub fn find_moonshine_medium() -> Option<String> {
             }
         }
     }
-    let profile = std::env::var("USERPROFILE").ok()?;
-    let snapshots = PathBuf::from(profile)
+    let snapshots = absolute_dir("USERPROFILE")?
         .join(r".cache\huggingface\hub\models--handy-computer--moonshine-streaming-medium-gguf\snapshots");
     let entries = std::fs::read_dir(snapshots).ok()?;
     for entry in entries.flatten() {
@@ -398,8 +431,7 @@ pub fn moonshine_medium_installed() -> bool {
 }
 
 fn find_handy_q8_nemotron() -> Option<String> {
-    let profile = std::env::var("USERPROFILE").ok()?;
-    let snapshots = PathBuf::from(profile)
+    let snapshots = absolute_dir("USERPROFILE")?
         .join(r".cache\huggingface\hub\models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf\snapshots");
     let entries = std::fs::read_dir(snapshots).ok()?;
     for entry in entries.flatten() {
@@ -411,20 +443,30 @@ fn find_handy_q8_nemotron() -> Option<String> {
     None
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ByokConfig {
     #[serde(default)]
+    #[cfg_attr(windows, serde(with = "protected_key"))]
     pub openai_api_key: String,
     #[serde(default)]
     pub openai_base_url: String,
     #[serde(default)]
+    #[cfg_attr(windows, serde(with = "protected_key"))]
     pub anthropic_api_key: String,
     #[serde(default)]
     pub anthropic_base_url: String,
     #[serde(default)]
+    #[cfg_attr(windows, serde(with = "protected_key"))]
     pub gemini_api_key: String,
     #[serde(default)]
     pub gemini_base_url: String,
+}
+
+impl std::fmt::Debug for ByokConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Custom endpoints can also contain credentials.
+        f.debug_struct("ByokConfig").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -580,17 +622,7 @@ impl AppConfig {
                 if cfg.voice.vad_silence_ms <= 512 {
                     cfg.voice.vad_silence_ms = 780;
                 }
-                // Auto-upgrade legacy Nemotron GGUF paths to Moonshine Streaming Medium (higher accuracy, 2x lighter & faster)
-                let model_lower = cfg.voice.stt_model_path.to_ascii_lowercase();
-                if model_lower.contains("nemotron-3.5-asr-streaming") {
-                    if let Some(ms) = find_moonshine_medium() {
-                        cfg.voice.stt_model_path = ms;
-                    } else if model_lower.ends_with("q5_k_m.gguf") {
-                        if let Some(q8) = find_handy_q8_nemotron() {
-                            cfg.voice.stt_model_path = q8;
-                        }
-                    }
-                }
+                cfg.voice.recover_missing_legacy_model();
                 return cfg;
             }
         }
@@ -686,6 +718,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_partial_speech_install_does_not_hide_a_complete_runtime() {
+        let root = std::env::temp_dir().join(format!("buadive-config-{}", uuid::Uuid::new_v4()));
+        let pack = root.join("voice-0.6");
+        let handy = root.join("Handy");
+        assert_eq!(voice_runtime(&pack, &handy), pack);
+        for dir in [&handy, &pack] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("transcribe.dll"), []).unwrap();
+            assert_eq!(voice_runtime(&pack, &handy), handy);
+            std::fs::write(dir.join("silero_vad.onnx"), []).unwrap();
+            std::fs::write(dir.join("onnxruntime.dll"), []).unwrap();
+            assert_eq!(voice_runtime(&pack, &handy), *dir);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn accounts_keep_separate_models_and_api_settings() {
         let mut c = AppConfig::default();
         c.provider = ProviderKind::Codex;
@@ -729,6 +778,15 @@ mod tests {
     }
 
     #[test]
+    fn new_profiles_prefer_acceleration_and_keep_a_saved_cpu_preference() {
+        let mut voice = VoiceConfig::default();
+        assert!(voice.use_vulkan);
+        voice.use_vulkan = false;
+        let saved = serde_json::to_string(&voice).unwrap();
+        assert!(!serde_json::from_str::<VoiceConfig>(&saved).unwrap().use_vulkan);
+    }
+
+    #[test]
     fn notch_and_tray_preferences_are_opt_in_and_survive_a_reload() {
         // Configs written before these settings existed must still load, with both off.
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
@@ -750,7 +808,31 @@ mod tests {
         for model in SpeechModel::ALL {
             assert_eq!(SpeechModel::from_path(&format!(r"C:\gigaam\models\{}", model.file_name())), model);
         }
-        assert_eq!(SpeechModel::from_path("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"), SpeechModel::Moonshine);
+        assert_eq!(SpeechModel::from_path("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"), SpeechModel::Nemotron);
+        assert_eq!(SpeechModel::from_path(r"C:\nemotron\GIGAAM-v4.gguf"), SpeechModel::GigaAm);
+        assert_eq!(SpeechModel::from_path("models/NEMOTRON-SPEECH-STREAMING-EN-0.6B-Q8_0.GGUF"), SpeechModel::Nemotron);
+        assert_eq!(SpeechModel::from_path("nemotron/other-moonshine.gguf"), SpeechModel::Moonshine);
+    }
+
+    #[test]
+    fn explicit_speech_choices_survive_configuration_reload() {
+        let mut voice = VoiceConfig::default();
+        for model in SpeechModel::ALL {
+            voice.stt_model_path = format!("my-models/{}", model.file_name());
+            let saved = serde_json::to_string(&voice).unwrap();
+            let mut reloaded: VoiceConfig = serde_json::from_str(&saved).unwrap();
+            reloaded.recover_missing_legacy_model();
+            assert_eq!(reloaded.stt_model_path, voice.stt_model_path);
+        }
+        let dir = std::env::temp_dir().join(format!("buadive-model-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf");
+        std::fs::write(&file, b"placeholder").unwrap();
+        voice.stt_model_path = file.to_string_lossy().into_owned();
+        voice.recover_missing_legacy_model();
+        assert_eq!(std::path::Path::new(&voice.stt_model_path), file);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

@@ -167,6 +167,15 @@ enum SttModelFamily {
 }
 
 impl SttModelFamily {
+    fn utterance_limit_ms(self) -> usize {
+        match self {
+            // The native decoder caches its streaming context. Keep longer
+            // sentences together while bounding work on continuous noise.
+            Self::ParakeetNemotron => 60_000,
+            _ => 28_800,
+        }
+    }
+
     /// Samples to collect before the first partial of a window.
     fn first_decode_len(self) -> usize {
         match self {
@@ -198,6 +207,11 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
     } else if lower.contains("gigaam") {
         let label = if lower.contains("v4") { "GigaAM v4" } else { "GigaAM" };
         (SttModelFamily::GigaAm, label.to_string())
+    } else if lower.contains("nemotron-speech-streaming-en") {
+        (
+            SttModelFamily::ParakeetNemotron,
+            "Nemotron Speech English".to_string(),
+        )
     } else if lower.contains("nemotron") {
         (
             SttModelFamily::ParakeetNemotron,
@@ -230,6 +244,7 @@ struct MoonshineWindowedStream {
     preroll_pcm: Vec<f32>,
     voiced_samples: usize,
     quiet_samples: usize,
+    decoded_during_silence: bool,
     last_decoded_len: usize,
 }
 
@@ -241,6 +256,7 @@ impl MoonshineWindowedStream {
         self.preroll_pcm.clear();
         self.voiced_samples = 0;
         self.quiet_samples = 0;
+        self.decoded_during_silence = false;
         self.last_decoded_len = 0;
     }
 
@@ -274,6 +290,7 @@ fn join_clauses(left: &str, right: &str) -> String {
 pub struct TranscribeEngine {
     _lib: Library,
     session: *mut c_void,
+    using_vulkan: bool,
     version: String,
     model_family: SttModelFamily,
     model_label: String,
@@ -300,6 +317,16 @@ pub struct TranscribeEngine {
 // TranscribeEngine owns its session pointer exclusively and is accessed from a single voice worker thread.
 unsafe impl Send for TranscribeEngine {}
 
+fn with_cpu_fallback<T>(prefer_vulkan: bool, mut open: impl FnMut(bool) -> Result<T>) -> Result<T> {
+    if prefer_vulkan {
+        match open(true) {
+            Ok(session) => return Ok(session),
+            Err(error) => tracing::warn!("GPU speech initialization failed. Retrying on CPU: {error:#}"),
+        }
+    }
+    open(false)
+}
+
 impl TranscribeEngine {
     pub fn load(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
         if !dll_path.is_file() {
@@ -309,21 +336,43 @@ impl TranscribeEngine {
             return Err(anyhow!("STT model not found at {}", model_path.display()));
         }
 
-        // Ensure sibling DLLs (ggml.dll, ggml-cpu-*.dll, ggml-vulkan.dll) next to transcribe.dll resolve cleanly
-        if let Some(dir) = dll_path.parent() {
-            let current_path = std::env::var("PATH").unwrap_or_default();
-            let dir_str = dir.to_string_lossy();
-            if !current_path.contains(dir_str.as_ref()) {
-                unsafe {
-                    std::env::set_var("PATH", format!("{};{}", dir_str, current_path));
+        with_cpu_fallback(use_vulkan, |gpu| {
+            let mut engine = Self::open_backend(dll_path, model_path, n_threads, gpu)?;
+            // Some drivers only create the compute pipeline on the first inference.
+            // Do that on the voice worker, before reporting readiness. Silence never
+            // enters a live stream or the steering queue.
+            if engine.model_family == SttModelFamily::ParakeetNemotron {
+                // Exercise the native streaming path, including the decoder, before
+                // advertising readiness. No synthetic text reaches the voice hub.
+                // Two 560 ms chunks also cover the model's first cached block.
+                engine.begin_stream()?;
+                let silence = vec![0.0; 8_960];
+                for _ in 0..2 {
+                    engine.feed_voiced(&silence, false)?;
                 }
+                engine.finalize()?;
+            } else if gpu && engine.uses_windowed_run() {
+                let _ = engine.run_oneshot(&[0.0; 6_720])?;
             }
-        }
+            Ok(engine)
+        })
+    }
 
-        let lib = unsafe {
-            Library::new(dll_path)
-                .with_context(|| format!("failed to load {}", dll_path.display()))?
+    fn open_backend(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
+        // Resolve ggml siblings only for this load. Changing process-wide PATH would
+        // also affect provider lookups and every child CLI launched by the app.
+        let dll_path = std::path::absolute(dll_path)?;
+        #[cfg(windows)]
+        let lib: Library = unsafe {
+            use libloading::os::windows::{
+                Library as WinLibrary, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            };
+            WinLibrary::load_with_flags(&dll_path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+                .with_context(|| format!("failed to load {}", dll_path.display()))?.into()
         };
+        #[cfg(not(windows))]
+        let lib = unsafe { Library::new(&dll_path) }
+            .with_context(|| format!("failed to load {}", dll_path.display()))?;
 
         unsafe {
             let fn_abi_size: FnAbiStructSize = *lib.get(b"transcribe_abi_struct_size\0")?;
@@ -410,6 +459,7 @@ impl TranscribeEngine {
             Ok(Self {
                 _lib: lib,
                 session,
+                using_vulkan: use_vulkan,
                 version,
                 model_family,
                 model_label,
@@ -443,13 +493,24 @@ impl TranscribeEngine {
         &self.model_label
     }
 
+    /// Upper bound on one uninterrupted stream. A speech pause ends it earlier.
+    pub fn utterance_limit_ms(&self) -> usize {
+        self.model_family.utterance_limit_ms()
+    }
+
+    pub fn backend_label(&self) -> &'static str {
+        if self.using_vulkan { "Vulkan GPU" } else { "CPU" }
+    }
+
     fn uses_windowed_run(&self) -> bool {
         matches!(self.model_family, SttModelFamily::MoonshineStreaming | SttModelFamily::GigaAm)
             && self.fn_run.is_some()
             && self.fn_full_text.is_some()
     }
 
-    fn run_oneshot(&mut self, samples_16k: &[f32]) -> Result<String> {
+    // The synchronous native call borrows PCM only until it returns. The voice
+    // worker exclusively owns this session, so no window-sized copy is needed.
+    fn run_oneshot(&self, samples_16k: &[f32]) -> Result<String> {
         if samples_16k.len() < 1_600 {
             return Ok(String::new());
         }
@@ -520,7 +581,7 @@ impl TranscribeEngine {
                 SttModelFamily::ParakeetNemotron => {
                     if let Some(init_fn) = self.fn_parakeet_ext_init {
                         init_fn(&mut pk_ext);
-                        // att_context_right = 6 (560ms lookahead): high accuracy at 2x faster cadence than 1120ms.
+                        // Six frames of right context (480 ms) yield one update every 560 ms.
                         pk_ext.att_context_right = 6;
                         stream_params.family = &pk_ext.ext as *const TranscribeExt;
                     }
@@ -580,8 +641,7 @@ impl TranscribeEngine {
                     return Ok(self.moonshine_window.combined_text());
                 }
                 if !self.moonshine_window.preroll_pcm.is_empty() {
-                    let pre = std::mem::take(&mut self.moonshine_window.preroll_pcm);
-                    self.moonshine_window.window_pcm.extend_from_slice(&pre);
+                    self.moonshine_window.window_pcm.append(&mut self.moonshine_window.preroll_pcm);
                 }
             }
 
@@ -592,6 +652,7 @@ impl TranscribeEngine {
             };
             if voiced {
                 self.moonshine_window.voiced_samples += samples_16k.len();
+                self.moonshine_window.decoded_during_silence = false;
             }
             // Track natural clause/breath dips (either Silero unvoiced OR near-silence RMS)
             // so mid-utterance commits land cleanly between phrases instead of slicing a word in half.
@@ -613,8 +674,8 @@ impl TranscribeEngine {
                 || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048);
             let hard_commit = cur_len >= 192_000;
             if pause_commit || hard_commit {
-                let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
-                let decoded = self.run_oneshot(&pcm)?;
+                let decoded = self.run_oneshot(&self.moonshine_window.window_pcm)?;
+                self.moonshine_window.window_pcm.clear();
                 if !decoded.is_empty() {
                     self.moonshine_window.committed =
                         join_clauses(&self.moonshine_window.committed, &decoded);
@@ -623,6 +684,7 @@ impl TranscribeEngine {
                 self.moonshine_window.preroll_pcm.clear();
                 self.moonshine_window.voiced_samples = 0;
                 self.moonshine_window.quiet_samples = 0;
+                self.moonshine_window.decoded_during_silence = false;
                 self.moonshine_window.last_decoded_len = 0;
                 return Ok(self.moonshine_window.committed.clone());
             }
@@ -638,11 +700,16 @@ impl TranscribeEngine {
                 16_000 // 1000ms @ 16kHz
             };
             let since_last = cur_len.saturating_sub(self.moonshine_window.last_decoded_len);
-            if voiced_len >= 5_120 && cur_len >= self.model_family.first_decode_len() && since_last >= cadence {
-                let pcm = self.moonshine_window.window_pcm.clone();
-                let decoded = self.run_oneshot(&pcm)?;
+            // Keep the first correction in a pause, then leave the CPU/GPU
+            // free for finalization until another voiced frame arrives.
+            // The final decode still receives every sample, including silence.
+            if !self.moonshine_window.decoded_during_silence
+                && voiced_len >= 5_120 && cur_len >= self.model_family.first_decode_len() && since_last >= cadence
+            {
+                let decoded = self.run_oneshot(&self.moonshine_window.window_pcm)?;
                 self.moonshine_window.active_text = decoded;
                 self.moonshine_window.last_decoded_len = cur_len;
+                self.moonshine_window.decoded_during_silence = !voiced;
             }
             return Ok(self.moonshine_window.combined_text());
         }
@@ -674,8 +741,7 @@ impl TranscribeEngine {
             if self.moonshine_window.voiced_samples >= 3_200
                 && cur_len > self.moonshine_window.last_decoded_len
             {
-                let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
-                if let Ok(decoded) = self.run_oneshot(&pcm) {
+                if let Ok(decoded) = self.run_oneshot(&self.moonshine_window.window_pcm) {
                     self.moonshine_window.active_text = decoded;
                 }
             }
@@ -687,11 +753,15 @@ impl TranscribeEngine {
         unsafe {
             let mut update = std::mem::zeroed::<TranscribeStreamUpdate>();
             (self.fn_stream_update_init)(&mut update);
-            let _ = (self.fn_stream_finalize)(self.session, &mut update);
-            let text = self.current_text().unwrap_or_default();
+            let rc = (self.fn_stream_finalize)(self.session, &mut update);
+            let result = if rc == TRANSCRIBE_OK {
+                self.current_text()
+            } else {
+                Err(anyhow!("transcribe_stream_finalize failed: {}", status_to_str(self.fn_status_string, rc)))
+            };
             (self.fn_stream_reset)(self.session);
             self.stream_active = false;
-            Ok(text)
+            result
         }
     }
 
@@ -783,10 +853,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_cpu_preference_skips_the_gpu_and_a_failed_gpu_retries_once() {
+        for prefer_gpu in [false, true] {
+            let mut attempts = Vec::new();
+            let result = with_cpu_fallback(prefer_gpu, |gpu| {
+                attempts.push(gpu);
+                if gpu { Err(anyhow!("unavailable")) } else { Ok("cpu") }
+            }).unwrap();
+            assert_eq!(result, "cpu");
+            assert_eq!(attempts, if prefer_gpu { vec![true, false] } else { vec![false] });
+        }
+        let mut attempts = Vec::new();
+        let result = with_cpu_fallback(true, |gpu| {
+            attempts.push(gpu);
+            Ok(gpu)
+        }).unwrap();
+        assert!(result);
+        assert_eq!(attempts, [true]);
+    }
+
+    #[test]
+    fn native_streams_keep_long_sentences_together_and_remain_bounded() {
+        let native = SttModelFamily::ParakeetNemotron.utterance_limit_ms();
+        assert!(native > 31_104);
+        assert_eq!(native / 32, 1_875);
+        for family in [SttModelFamily::MoonshineStreaming, SttModelFamily::GigaAm, SttModelFamily::Generic] {
+            assert_eq!(family.utterance_limit_ms() / 32, 900);
+        }
+    }
+
+    #[test]
     fn model_family_comes_from_the_file_name() {
         for (file, family, label) in [
             ("gigaam-v4-e2e-rnnt-Q8_0.gguf", SttModelFamily::GigaAm, "GigaAM v4"),
             ("moonshine-streaming-medium-Q8_0.gguf", SttModelFamily::MoonshineStreaming, "Moonshine Medium Streaming"),
+            ("nemotron-speech-streaming-en-0.6b-Q8_0.gguf", SttModelFamily::ParakeetNemotron, "Nemotron Speech English"),
+            ("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf", SttModelFamily::ParakeetNemotron, "Nemotron 3.5 Streaming"),
         ] {
             assert_eq!(detect_model_family_and_label(Path::new(file)), (family, label.to_string()));
         }

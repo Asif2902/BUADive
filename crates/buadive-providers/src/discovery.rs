@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::oneshot;
 
 /// Returns a clean environment for spawning vendor CLIs so we NEVER touch T3 Code's live userdata
 /// or inherit stale Antigravity/SSH env vars.
@@ -225,6 +226,7 @@ pub fn winget_package(command: &str) -> Option<&'static str> {
 /// folder to PATH instead, which a running app does not see, and the executable
 /// keeps its original name (Codex ships as `codex-x86_64-pc-windows-msvc.exe`).
 fn resolve_winget_package(command: &str, packages: &Path) -> Option<PathBuf> {
+    if !packages.is_absolute() { return None; }
     let prefix = format!("{}_", winget_package(command)?);
     let names = [
         format!("{command}.exe"),
@@ -240,21 +242,9 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     if command == "http" {
         return None;
     }
-    let exts = [".exe", ".EXE", ".cmd", ".CMD", ".bat", ".BAT", ""];
-
-    // 1. Scan PATH
-    if let Ok(path_env) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            for ext in exts {
-                let candidate = dir.join(format!("{}{}", command, ext));
-                if usable_candidate(command, &candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-
-    // 2. Well-known Windows user install paths
+    // Search absolute PATH entries and known user install directories. An empty
+    // or relative entry would run a file from the launch folder on startup.
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
     let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let appdata = std::env::var("APPDATA").unwrap_or_default();
     let userprofile = std::env::var("USERPROFILE").unwrap_or_default();
@@ -268,16 +258,18 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
         PathBuf::from(&userprofile).join(".grok").join("bin"),
         PathBuf::from(&userprofile).join(".local").join("bin"),
     ];
-    for dir in extra_dirs {
-        for ext in exts {
-            let candidate = dir.join(format!("{}{}", command, ext));
+    let names = [".exe", ".EXE", ".cmd", ".CMD", ".bat", ".BAT", ""]
+        .map(|ext| format!("{command}{ext}"));
+    for dir in std::env::split_paths(&path_env).chain(extra_dirs).filter(|dir| dir.is_absolute()) {
+        for name in &names {
+            let candidate = dir.join(name);
             if usable_candidate(command, &candidate) {
                 return Some(candidate);
             }
         }
     }
 
-    // 3. WinGet portable packages installed without an alias
+    // WinGet portable packages installed without an alias
     [
         PathBuf::from(&local_app).join(r"Microsoft\WinGet\Packages"),
         PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"WinGet\Packages"),
@@ -321,10 +313,15 @@ pub async fn login_info(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>
 
 pub async fn discover_provider(kind: ProviderKind, live_discover: bool) -> ProviderStatus {
     let id = buadive_core::AppConfig::load().account_id(&kind);
-    discover_account(kind, live_discover, id).await
+    discover_account(kind, live_discover, id, None).await
 }
 
-async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uuid::Uuid>) -> ProviderStatus {
+async fn discover_account(
+    kind: ProviderKind,
+    live_discover: bool,
+    id: Option<uuid::Uuid>,
+    preview: Option<oneshot::Sender<ProviderStatus>>,
+) -> ProviderStatus {
     let command = command_for_provider(&kind);
     let exe = resolve_executable(command);
     let installed = kind.is_byok() || exe.is_some();
@@ -345,26 +342,12 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
     };
     let supports_vision = !matches!(kind, ProviderKind::Grok | ProviderKind::Kiro | ProviderKind::Pi);
 
-    let mut models = fallback_models(&kind);
-    let mut source = "presets".to_string();
-
-    if live_discover && !kind.is_byok() && signed_in != Some(false) {
-        if let Some(ref exe_path) = exe {
-            if let Ok(Some(live)) = probe_live_models(&kind, exe_path, id).await {
-                if !live.is_empty() {
-                    models = live;
-                    source = "CLI".to_string();
-                }
-            }
-        }
-    }
-
-    ProviderStatus {
+    let mut status = ProviderStatus {
         id: kind.id().to_string(),
         label: kind.display_name().to_string(),
         short_label: kind.short_name().to_string(),
         command: command.to_string(),
-        executable_path: exe.map(|p| p.to_string_lossy().to_string()),
+        executable_path: exe.as_ref().map(|p| p.to_string_lossy().into_owned()),
         installed,
         signed_in,
         account_email: login.and_then(|v|v.1),
@@ -373,20 +356,53 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
         supports_effort,
         effort_levels,
         supports_vision,
-        models,
-        source,
+        models: fallback_models(&kind),
+        source: "presets".into(),
         kind,
+    };
+    if let Some(tx) = preview {
+        let _ = tx.send(status.clone());
     }
+    if live_discover && !status.kind.is_byok() && signed_in != Some(false)
+        && let Some(path) = exe
+        && let Ok(Some(models)) = probe_live_models(&status.kind, &path, id).await
+        && !models.is_empty()
+    {
+        status.models = models;
+        status.source = "CLI".into();
+    }
+    status
 }
 
 pub async fn probe_all_providers(live_discover: bool) -> Vec<ProviderStatus> {
     let cfg = buadive_core::AppConfig::load();
+    probe_configured(&cfg, live_discover, None::<fn(Vec<ProviderStatus>)>).await
+}
+
+/// Publish sign-in status as soon as it is available. Each CLI can start fetching
+/// its models immediately, without waiting for the slowest login check or repeating it.
+pub async fn probe_configured(
+    cfg: &buadive_core::AppConfig,
+    live_discover: bool,
+    preview: Option<impl FnOnce(Vec<ProviderStatus>)>,
+) -> Vec<ProviderStatus> {
+    let mut previews = Vec::new();
     let mut handles = Vec::new();
     for kind in ProviderKind::all().iter().cloned() {
         let id = cfg.account_id(&kind);
-        handles.push(tokio::spawn(async move {
-            discover_account(kind, live_discover, id).await
-        }));
+        let tx = preview.as_ref().map(|_| {
+            let (tx, rx) = oneshot::channel();
+            previews.push(rx);
+            tx
+        });
+        handles.push(tokio::spawn(discover_account(kind, live_discover, id, tx)));
+    }
+    if let Some(publish) = preview {
+        let mut quick = Vec::new();
+        for rx in previews {
+            if let Ok(status) = rx.await { quick.push(status); }
+        }
+        publish(quick);
     }
     let mut out = Vec::new();
     for h in handles {

@@ -10,6 +10,7 @@ fn unavailable_model_blocks_local_launch_before_tool_dispatch() {
     let mut config = AppConfig::default();
     config.provider = ProviderKind::OpenAiByok;
     config.model = "offline-test".into();
+    config.network_health_monitoring = false;
     config.byok.openai_base_url = "http://127.0.0.1:1/v1".into();
     for (key, expected) in [("", "Settings"), ("fixture", "Network")] {
         config.byok.openai_api_key = key.into();
@@ -33,15 +34,17 @@ fn unavailable_model_blocks_local_launch_before_tool_dispatch() {
         let trace = String::from_utf8_lossy(&output.stdout);
         assert!(!output.status.success());
         assert!(
-            trace.contains("Model unavailable"),
+            trace.contains("Model check failed (Error)"),
             "expected a failed preflight"
         );
+        assert!(!trace.contains("Choose a working model"), "credentials and transport failures do not invalidate a model");
         assert!(
             trace.contains(expected),
             "expected {expected}, got {}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(!trace.contains("(ToolCall)"));
+        assert!(!trace.contains("(ToolResult)"));
     }
     fs::remove_dir_all(root).unwrap();
 }

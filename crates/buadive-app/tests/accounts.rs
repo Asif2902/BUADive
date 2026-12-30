@@ -77,6 +77,56 @@ async fn isolated_login_worker() {
     assert_eq!(signed_in(&kind, &shim, b).await, Some(true));
 }
 
+#[test]
+fn startup_reuses_login_status_and_ignores_relative_search_paths() {
+    use buadive_providers::discovery::probe_configured;
+    if let Some(root) = env::var_os("BUADIVE_DISCOVERY_TEST") {
+        let root = std::path::PathBuf::from(root);
+        assert!(root.file_name().unwrap().to_string_lossy().starts_with("buadive-discovery-"));
+        assert_eq!(env::current_dir().unwrap(), root);
+        assert!(resolve_executable("agy").is_none());
+        let mut preview = Vec::new();
+        let live = tokio::runtime::Runtime::new().unwrap().block_on(probe_configured(
+            &AppConfig::default(),
+            true,
+            Some(|statuses| preview = statuses),
+        ));
+        for statuses in [&preview, &live] {
+            assert_eq!(statuses.len(), ProviderKind::all().len());
+            for (status, kind) in statuses.iter().zip(ProviderKind::all()) {
+                assert_eq!(&status.kind, kind);
+                if *kind == ProviderKind::Claude {
+                    assert_eq!(status.signed_in, Some(true));
+                    assert!(!status.models.is_empty());
+                }
+            }
+        }
+        assert_eq!(fs::read_to_string(root.join("log")).unwrap().lines().count(), 1);
+        return;
+    }
+
+    let root = env::temp_dir().join(format!("buadive-discovery-{}", Uuid::new_v4()));
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(root.join("agy.cmd"), "@exit /b 1\r\n").unwrap();
+    fs::write(
+        bin.join("claude.cmd"),
+        "@echo %*>>\"%BUADIVE_DISCOVERY_TEST%\\log\"\r\n@exit /b 0\r\n",
+    ).unwrap();
+    let status = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "startup_reuses_login_status_and_ignores_relative_search_paths"])
+        .current_dir(&root)
+        .env("APPDATA", &root)
+        .env("LOCALAPPDATA", &root)
+        .env("USERPROFILE", &root)
+        .env("ProgramFiles", &root)
+        .env("PATH", format!(";.;{}", bin.display()))
+        .env("BUADIVE_DISCOVERY_TEST", &root)
+        .status().unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(status.success());
+}
+
 #[tokio::test]
 async fn antigravity_identity_updates_without_restarting() {
     use buadive_providers::discovery::login_info;

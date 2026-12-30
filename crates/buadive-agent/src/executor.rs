@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use buadive_core::steer::ForegroundTarget;
 use buadive_core::{AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
     capture_cv_region, capture_screenshot, capture_snippet, capture_snippet_sized,
@@ -102,6 +103,107 @@ pub(crate) fn action_caption(tool: &str, args: &Value) -> String {
     if target.is_empty() { action_label(tool).into() } else { format!("{verb} {}", short_label(target, 30)) }
 }
 
+fn same_foreground(expected: ForegroundTarget, current: ForegroundTarget,
+                   bound: &WindowInfo, live: &WindowInfo) -> bool {
+    expected == current && current.hwnd != 0 && current.pid != 0 && current.pid != std::process::id()
+        && bound.hwnd == current.hwnd && live.hwnd == bound.hwnd
+        && bound.is_foreground && live.is_foreground && !live.is_minimized
+        && !bound.process_name.is_empty() && !bound.title.is_empty()
+        && bound.process_name == live.process_name && bound.class_name == live.class_name
+        && bound.title == live.title && !buadive_uia::is_self_window(live)
+        && !matches!(live.class_name.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "#32770")
+}
+
+fn same_companion(expected: ForegroundTarget, current: ForegroundTarget,
+                  bound: &WindowInfo, live: &WindowInfo) -> bool {
+    expected == current && current.pid == std::process::id() && current.hwnd != 0
+        && bound.hwnd == current.hwnd && live.hwnd == current.hwnd
+        && bound.is_foreground && live.is_foreground && !live.is_minimized
+        && bound.title == "BUA Dive" && live.title == bound.title
+        && !bound.class_name.is_empty() && bound.class_name != "#32770"
+        && live.class_name == bound.class_name
+}
+
+/// A protection failure must end the plan instead of prompting the model to
+/// try the same thing through keystrokes, clicks or another window.
+#[derive(Debug)]
+pub(crate) struct ProtectedWindow;
+
+impl std::fmt::Display for ProtectedWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BUA Dive is in front. Say “minimize this window” or focus the app you want to use.")
+    }
+}
+impl std::error::Error for ProtectedWindow {}
+
+fn protected_snapshot(win: &WindowInfo) -> bool {
+    // The built-in test window is a separate process using the same executable.
+    buadive_uia::is_self_window(win)
+        && !(win.title == "BUADive Sandbox Target" && win.class_name == "BUADiveSandboxWindowClass")
+}
+
+fn global_media_key(keys: &str) -> bool {
+    matches!(keys.trim().to_ascii_lowercase().as_str(),
+        "media_play_pause" | "play_pause" | "playpause" | "media_next" | "next_track"
+        | "media_prev" | "prev_track" | "previous_track" | "volume_mute" | "mute"
+        | "volume_up" | "vol_up" | "volume_down" | "vol_down")
+}
+
+fn guarded_input(tool: &str, args: &Value) -> bool {
+    match tool {
+        "hotkey" | "press" | "press_key" | "keypress" | "key" => !global_media_key(&extract_hotkey_string(args)),
+        "clipboard_copy_files" | "clipboard_write" => args["paste"] == true,
+        "escape" | "click" | "type_text" | "drag" | "drag_drop" | "draw_strokes" | "scroll"
+        | "hold_key" | "relative_move" | "toggle" | "select" | "expand" => true,
+        _ => false,
+    }
+}
+
+/// This path accepts only a final user utterance and only the active companion
+/// belonging to this process. The generic model tool has no access to it.
+pub(crate) fn control_companion(
+    input: &buadive_core::SteerEvent, target: ForegroundTarget, bound: Option<&WindowInfo>,
+    hub: &SteeringHub, cancel_epoch: u64,
+) -> Result<String> {
+    use buadive_core::quick::{finalized, QuickRequest};
+    let Some(QuickRequest::Window { verb, checks, .. }) = finalized(input) else {
+        return Err(anyhow!("Please repeat the window command."));
+    };
+    let live = buadive_uia::engine::foreground_info();
+    anyhow::ensure!(bound.is_some_and(|win| same_companion(target, ForegroundTarget::capture(), win, &live)),
+        "The active window changed. Focus BUA Dive and try again.");
+    let action = match verb {
+        "minimize" => WindowAction::Minimize,
+        "maximize" => WindowAction::Maximize,
+        "restore" => WindowAction::Restore,
+        "close" => WindowAction::Close,
+        _ => return Err(anyhow!("Unknown window action")),
+    };
+    anyhow::ensure!(!hub.is_cancelled() && !hub.is_paused() && hub.cancel_epoch() == cancel_epoch,
+        "Window action stopped by user.");
+    manage_window_hwnd(target.hwnd, action)?;
+    let reply = match verb {
+        "close" => "Asked BUA Dive to close.",
+        _ => {
+            let hwnd = windows::Win32::Foundation::HWND(target.hwnd as *mut _);
+            let after = buadive_uia::engine::window_info_from_hwnd(hwnd, false);
+            match verb {
+                "minimize" if after.is_minimized => "Minimized BUA Dive.",
+                "maximize" if after.is_maximized => "Maximized BUA Dive.",
+                "restore" if !after.is_maximized && !after.is_minimized => "Restored BUA Dive.",
+                _ => return Err(anyhow!("Windows didn’t confirm the change. No shortcut was sent.")),
+            }
+        }
+    };
+    let mut message = String::new();
+    if checks.screen { message.push_str("I could see the BUA Dive window. "); }
+    if checks.hearing && input.source == buadive_core::SteerSource::VoiceFinal {
+        message.push_str("Your voice is coming through. ");
+    }
+    message.push_str(reply);
+    Ok(message)
+}
+
 impl ToolExecutor {
     pub fn new(uia: UiaEngine, cursor: Option<CursorAnimator>, apps: AppCatalog) -> Self {
         Self {
@@ -116,6 +218,43 @@ impl ToolExecutor {
     pub fn with_uia_signal(mut self, signal: UiaChangeSignal) -> Self {
         self.uia_signal = Some(signal);
         self
+    }
+
+    /// Only for exact, finalized references to the current window. Never search by
+    /// title or retry on another window if the user changed focus while speaking.
+    pub(crate) fn execute_foreground(&self, verb: &str, target: ForegroundTarget,
+        snap: Option<&UiSnapshot>, cfg: &AppConfig, hub: &SteeringHub) -> Result<ExecutedAction> {
+        let started = Instant::now();
+        let bound = &snap.ok_or_else(|| anyhow!("No active window. Focus the target and try again."))?.window;
+        let action = match verb {
+            "minimize" => WindowAction::Minimize,
+            "maximize" => WindowAction::Maximize,
+            "restore" => WindowAction::Restore,
+            "close" => WindowAction::Close,
+            _ => return Err(anyhow!("Unknown window action")),
+        };
+        let check = || {
+            let live = buadive_uia::engine::foreground_info();
+            anyhow::ensure!(same_foreground(target, ForegroundTarget::capture(), bound, &live),
+                "Window changed or unavailable. Focus the intended app and try again.");
+            anyhow::ensure!(!hub.is_cancelled() && !hub.is_paused(), "Window action stopped by user");
+            Ok::<_, anyhow::Error>(live)
+        };
+        let live = check()?;
+        if let Some(cursor) = self.cursor.as_ref().filter(|_| cfg.animate_cursor && !live.rect.is_empty()) {
+            let (x, y) = live.rect.center();
+            anyhow::ensure!(cursor.glide_to(x, y, cfg.cursor_glide_ms, action_label("window_control"), false),
+                "Cancelled by user");
+            check()?;
+        }
+        manage_window_hwnd(target.hwnd, action)?;
+        // WM_CLOSE is a request. The app can still ask to save, or decline it.
+        let summary = format!("Requested {verb} for {}", bound.process_name);
+        Ok(ExecutedAction {
+            tool: "window_control".into(), output: summary.clone(), summary,
+            duration_ms: started.elapsed().as_millis() as u64,
+            new_snapshot: None, attached_image: None, aborted_by_user: false,
+        })
     }
 
     pub async fn execute(
@@ -146,6 +285,10 @@ impl ToolExecutor {
         let mut uia_rev_rx = self.uia_signal.as_ref().map(|s| s.subscribe());
 
         let window = last_snap.map_or(0, |s| s.window.hwnd);
+        if guarded_input(tool, args) && (last_snap.is_some_and(|s| protected_snapshot(&s.window))
+            || ForegroundTarget::capture().pid == std::process::id()) {
+            return Err(ProtectedWindow.into());
+        }
         let has_dom_watch_args = matches!(tool, "wait" | "watch_dom")
             && parse_dom_watch_spec(args, last_snap).is_some();
         let wait_until_change_arg = matches!(tool, "wait" | "watch_dom")
@@ -576,14 +719,10 @@ impl ToolExecutor {
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
-                let is_minimize_or_close = matches!(
-                    action_str.to_ascii_lowercase().as_str(),
-                    "minimize" | "close"
-                );
-                if is_self_target_query(&title_q) && !is_minimize_or_close {
-                    return Err(anyhow!(
-                        "Cannot focus/open BUA Dive's own window — focus the user's browser or target app instead"
-                    ));
+                if is_self_target_query(&title_q) || (title_q.is_empty()
+                    && (last_snap.is_some_and(|s| buadive_uia::is_self_window(&s.window))
+                        || ForegroundTarget::capture().pid == std::process::id())) {
+                    return Err(ProtectedWindow.into());
                 }
                 let is_generic_browser = matches!(
                     title_q.as_str(),
@@ -591,14 +730,7 @@ impl ToolExecutor {
                 );
                 let wins = self.uia.list_windows().await?;
                 let target_opt = if title_q.is_empty() {
-                    wins.into_iter().find(|w| w.is_foreground).or_else(|| {
-                        // Allow minimizing/closing if BUA Dive's companion window happens to be foreground
-                        // and the user explicitly said "minimize this app" with empty title.
-                        is_minimize_or_close
-                            .then(|| last_snap.map(|s| s.window.clone()))
-                            .flatten()
-                            .filter(|w| w.hwnd != 0)
-                    })
+                    wins.into_iter().find(|w| w.is_foreground && !buadive_uia::is_self_window(w))
                 } else if is_generic_browser {
                     wins.into_iter().find(|w| is_web_browser_process(&w.process_name))
                 } else {
@@ -616,7 +748,11 @@ impl ToolExecutor {
                     settle_ms = 120;
                 } else {
                     let target = target_opt
-                        .ok_or_else(|| anyhow!("no open window matching '{}'", title_q))?;
+                        .ok_or_else(|| if title_q.is_empty() {
+                            anyhow!("No active app window. Focus a window and try again.")
+                        } else {
+                            anyhow!("No open window matching '{}'", title_q)
+                        })?;
                     let action = match action_str.to_ascii_lowercase().as_str() {
                         "minimize" => WindowAction::Minimize,
                         "maximize" => WindowAction::Maximize,
@@ -882,12 +1018,13 @@ impl ToolExecutor {
                 // Hover-routed apps (Blender GHOST 3D viewport, Krita, Excalidraw, Figma, etc.)
                 // route shortcuts to whichever panel the pointer is hovering over — automatically
                 // hover the active viewport center inside BatchCursorScope if no explicit (x,y) was given.
-                let hover_xy = explicit_hover.or_else(|| {
+                let global = global_media_key(keys);
+                let hover_xy = if global { None } else { explicit_hover.or_else(|| {
                     last_snap.and_then(|snap| viewport_hover_point(snap))
-                });
+                }) };
                 summary = format!("Pressing {}", keys);
                 cue(hover_xy.or_else(focus), &summary, false)?;
-                if window != 0 {
+                if !global && window != 0 {
                     let _ = focus_window_by_hwnd(window);
                 }
                 if let Some((hx, hy)) = hover_xy {
@@ -3157,6 +3294,65 @@ fn eval_dom_watch_predicate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_companion_commands_are_bound_to_the_active_main_window() {
+        let id = ForegroundTarget { hwnd: 7, pid: std::process::id() };
+        let main = WindowInfo {
+            hwnd: id.hwnd, title: "BUA Dive".into(), process_name: "buadive.exe".into(),
+            class_name: "AppWindow".into(), is_foreground: true, ..Default::default()
+        };
+        assert!(same_companion(id, id, &main, &main));
+        assert!(protected_snapshot(&main));
+        assert!(!same_companion(id, ForegroundTarget {hwnd: 8, ..id}, &main, &main));
+        let other = ForegroundTarget {pid: id.pid + 1, ..id};
+        assert!(!same_companion(other, other, &main, &main));
+        for invalid in [
+            WindowInfo { title: "Other".into(), ..main.clone() },
+            WindowInfo { is_minimized: true, ..main.clone() },
+            WindowInfo { is_foreground: false, ..main.clone() },
+            WindowInfo { class_name: "#32770".into(), ..main.clone() },
+        ] {
+            assert!(!same_companion(id, id, &invalid, &invalid));
+        }
+        let sandbox = WindowInfo { title: "BUADive Sandbox Target".into(),
+            class_name: "BUADiveSandboxWindowClass".into(), ..main };
+        assert!(!protected_snapshot(&sandbox));
+        for keys in ["alt+space", "n", "win+down", "alt+f4", "volume_up+enter"] {
+            assert!(guarded_input("hotkey", &serde_json::json!({"keys":keys})));
+        }
+        assert!(guarded_input("clipboard_write", &serde_json::json!({"paste":true})));
+        assert!(!guarded_input("hotkey", &serde_json::json!({"keys":"volume_up"})));
+        assert!(!guarded_input("open_app", &serde_json::json!({})));
+    }
+
+    #[test]
+    fn a_window_action_stays_bound_to_the_foreground_process_and_document() {
+        use super::*;
+        let id = ForegroundTarget { hwnd: 104, pid: std::process::id() + 1 };
+        let win = WindowInfo {
+            hwnd: id.hwnd, process_name: "editor.exe".into(), title: "notes".into(),
+            class_name: "Editor".into(), is_foreground: true, ..Default::default()
+        };
+        assert!(same_foreground(id, id, &win, &win));
+        assert!(!same_foreground(id, ForegroundTarget { pid: id.pid + 1, ..id }, &win, &win));
+        assert!(!same_foreground(id, ForegroundTarget { hwnd: 0, ..id }, &win, &win));
+        for changed in [
+            WindowInfo { hwnd: 105, ..win.clone() },
+            WindowInfo { is_foreground: false, ..win.clone() },
+            WindowInfo { title: "other document".into(), ..win.clone() },
+            WindowInfo { process_name: "other.exe".into(), ..win.clone() },
+        ] {
+            assert!(!same_foreground(id, id, &win, &changed));
+        }
+        for invalid in [
+            WindowInfo { process_name: "buadive.exe".into(), ..win.clone() },
+            WindowInfo { class_name: "#32770".into(), ..win.clone() },
+            WindowInfo { title: String::new(), ..win.clone() },
+        ] {
+            assert!(!same_foreground(id, id, &invalid, &invalid));
+        }
+    }
+
     #[test]
     fn action_captions_do_not_echo_typed_text_clipboard_or_url_secrets() {
         use super::action_caption;

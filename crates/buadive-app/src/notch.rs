@@ -580,7 +580,7 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_ANIM_ID {
-                tick_notch_animation(hwnd);
+                update_and_present(hwnd, true);
             } else if wparam.0 == TIMER_KEEPALIVE_ID {
                 keep_notch_always_on_top(hwnd, false);
             }
@@ -665,7 +665,7 @@ fn toggle_mic(hwnd: HWND) {
         let on = st.shared.voice.toggle_listening();
         st.mic_until = Some(Instant::now() + Duration::from_millis(1400));
         if on {
-            // DIVE2 §1: Trigger concurrent UIA, readiness, and network preparation on mic activation!
+            // Warm a cold CLI without starting a prompt on mic activation.
             st.shared.hub.send(buadive_core::SteerEvent::prepare_session(""));
         } else {
             st.expanded_row = None;
@@ -720,8 +720,7 @@ fn toggle_notch_mode(hwnd: HWND) {
     render_and_present(hwnd);
 }
 
-fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, output_fresh: bool, cli_booting: bool) -> bool {
-    let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
+fn is_effective_compact(pref_compact: bool, running: bool, listening: bool, output_fresh: bool, cli_booting: bool) -> bool {
     // Always use the sleek compact pill for passive background CLI cold-starts when idle!
     pref_compact || (cli_booting && !running && !listening && !output_fresh)
 }
@@ -831,7 +830,7 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
             && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
     });
     let compact = is_effective_compact(
-        st,
+        st.shared.config.read().notch_mode == NotchMode::Compact,
         live.running,
         listening,
         compact_out || detailed_out,
@@ -1009,51 +1008,108 @@ fn target_extra_height(
     EXPAND_PAD_TOP + n * EXPAND_LINE_H + EXPAND_PAD_BOT
 }
 
-fn tick_notch_animation(hwnd: HWND) {
+fn resolve_speech_text<'a>(
+    voice: &'a buadive_voice::VoiceUiState,
+    live: &'a buadive_agent::LiveStatus,
+    stop_flash_until: Option<Instant>,
+) -> &'a str {
+    if stop_flash_until.is_some_and(|until| Instant::now() < until) {
+        return "Stopped";
+    }
+    if !voice.partial_transcript.is_empty() {
+        &voice.partial_transcript
+    } else if live.running && !live.goal.is_empty() {
+        &live.goal
+    } else if !voice.last_heard.is_empty() {
+        &voice.last_heard
+    } else if !live.goal.is_empty() {
+        &live.goal
+    } else if voice.listening {
+        "Listening…"
+    } else {
+        ""
+    }
+}
+
+fn flash_strength(since_start: f32, since_last: f32) -> f32 {
+    let t = (since_start / 0.18).min((1.95 - since_last) / 0.33).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+fn render_and_present(hwnd: HWND) {
+    update_and_present(hwnd, false);
+}
+
+// Animation and presentation share one snapshot. In particular, the output
+// used to measure the drawer is the same output that will be drawn in it.
+fn update_and_present(hwnd: HWND, animate: bool) {
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return };
+    let voice = st.shared.voice.ui_state();
+    let live = st.shared.harness.status();
+    if animate && live.running
+        && !buadive_cursor::is_synthetic_escape_active()
+        && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0
     {
-        let mut guard = state_slot().lock();
-        let Some(st) = guard.as_mut() else { return };
+        let _ = buadive_cursor::emergency_release_all_inputs();
+        st.shared.harness.lens.clear();
+        st.shared.hub.request_cancel();
+    }
+    let listening = st.shared.voice.is_listening();
+    let (active_provider, pref_compact) = {
+        let cfg = st.shared.config.read();
+        (cfg.provider.clone(), cfg.notch_mode == NotchMode::Compact)
+    };
+    let cli_startup = st
+        .shared
+        .harness
+        .providers
+        .startup_status_for(&active_provider);
+    let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
+    let compact_output_visible = is_compact_output_visible(
+        &live.output_text,
+        live.output_updated_at,
+        st.dismissed_output_at,
+    );
+    let detailed_output_fresh = live.output_updated_at.is_some_and(|at| {
+        st.dismissed_output_at != Some(at)
+            && !live.output_text.trim().is_empty()
+            && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
+    });
+    let output_active = if pref_compact {
+        compact_output_visible
+    } else {
+        detailed_output_fresh
+    };
+    let compact = is_effective_compact(pref_compact, live.running, listening, output_active, cli_booting);
+    let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
+    let mut rows = NotchRows {
+        speech,
+        flash: live.action_flash.as_ref().and_then(|(start, last, label)| {
+            let strength = flash_strength(start.elapsed().as_secs_f32(), last.elapsed().as_secs_f32());
+            (strength > 0. && matches!(live.activity, Activity::Acting | Activity::Idle)
+                && !st.tracking_mouse && st.expanded_row.is_none()
+                && !st.shared.hub.is_cancelled()).then_some((label.as_str(), strength))
+        }),
+        activity: live.activity,
+        clock: &live.output_clock,
+        seconds: st.animation_origin.elapsed().as_secs_f32() % 60.0,
+        thinking: &live.thinking_text,
+        tools: &live.tool_text,
+        tool_history: &live.tool_history,
+        output: &live.output_text,
+        show_compact_output: compact && compact_output_visible,
+        partial: voice.partial_transcript.trim(),
+        network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
+        cli_startup: cli_startup.as_deref(),
+        speaking: false,
+        compact,
+        running: live.running,
+        listening,
+    };
+    if animate {
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
-        let voice = st.shared.voice.ui_state();
-        let live = st.shared.harness.status();
-        if live.running
-            && !buadive_cursor::is_synthetic_escape_active()
-            && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0
-        {
-            let _ = buadive_cursor::emergency_release_all_inputs();
-            st.shared.harness.lens.clear();
-            st.shared.hub.request_cancel();
-        }
-        let listening = st.shared.voice.is_listening();
-        let active_provider = st.shared.config.read().provider.clone();
-        let cli_startup = st
-            .shared
-            .harness
-            .providers
-            .startup_status_for(&active_provider);
-        let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
-        let compact_output_visible = is_compact_output_visible(
-            &live.output_text,
-            live.output_updated_at,
-            st.dismissed_output_at,
-        );
-        let detailed_output_fresh = live.output_updated_at.is_some_and(|at| {
-            st.dismissed_output_at != Some(at)
-                && !live.output_text.trim().is_empty()
-                && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
-        });
-        let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
-        let output_active = if pref_compact {
-            compact_output_visible
-        } else {
-            detailed_output_fresh
-        };
-        let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
-        let speaking = listening
-            && (!voice.partial_transcript.trim().is_empty()
-                || voice.rms_level > 0.014
-                || st.wave.iter().any(|&v| v > 0.18));
         let mic_feedback = st.mic_until.is_some_and(|end| Instant::now() < end);
         st.expanded = mic_feedback || listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
         let target = if st.expanded { 1.0 } else { 0.0 };
@@ -1067,26 +1123,6 @@ fn tick_notch_animation(hwnd: HWND) {
         st.velocity = (st.velocity - rate * v * dt) * decay;
 
         // Smooth spring for vertical expansion (compact output drawer OR detailed row drawer)
-        let speech_str = resolve_speech_text(&voice, &live, st.stop_flash_until);
-        let rows = NotchRows {
-            speech: &speech_str,
-            flash: None,
-            activity: live.activity,
-            clock: &live.output_clock,
-            seconds: st.animation_origin.elapsed().as_secs_f32() % 60.0,
-            thinking: &live.thinking_text,
-            tools: &live.tool_text,
-            tool_history: &live.tool_history,
-            output: &live.output_text,
-            show_compact_output: compact && compact_output_visible,
-            partial: voice.partial_transcript.trim(),
-            network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
-            cli_startup: cli_startup.as_deref(),
-            speaking,
-            compact,
-            running: live.running,
-            listening,
-        };
         let target_extra = if !st.expanded {
             0.0
         } else if compact {
@@ -1120,40 +1156,6 @@ fn tick_notch_animation(hwnd: HWND) {
             }
         }
     }
-    render_and_present(hwnd);
-}
-
-fn resolve_speech_text(
-    voice: &buadive_voice::VoiceUiState,
-    live: &buadive_agent::LiveStatus,
-    stop_flash_until: Option<Instant>,
-) -> String {
-    if stop_flash_until.is_some_and(|until| Instant::now() < until) {
-        return "Stopped".to_string();
-    }
-    if !voice.partial_transcript.is_empty() {
-        voice.partial_transcript.clone()
-    } else if live.running && !live.goal.is_empty() {
-        live.goal.clone()
-    } else if !voice.last_heard.is_empty() {
-        voice.last_heard.clone()
-    } else if !live.goal.is_empty() {
-        live.goal.clone()
-    } else if voice.listening {
-        "Listening…".to_string()
-    } else {
-        String::new()
-    }
-}
-
-fn flash_strength(since_start: f32, since_last: f32) -> f32 {
-    let t = (since_start / 0.18).min((1.95 - since_last) / 0.33).clamp(0., 1.);
-    t * t * (3. - 2. * t)
-}
-
-fn render_and_present(hwnd: HWND) {
-    let mut guard = state_slot().lock();
-    let Some(st) = guard.as_mut() else { return };
     // Presenting would show the window again. The animation tick still runs while hidden,
     // because it is also what watches for Esc during a task.
     if st.shared.config.read().hide_notch {
@@ -1165,62 +1167,10 @@ fn render_and_present(hwnd: HWND) {
         sync_visibility(hwnd, true);
         return;
     }
-    let voice = st.shared.voice.ui_state();
-    let live = st.shared.harness.status();
-    let listening = st.shared.voice.is_listening();
-    let active_provider = st.shared.config.read().provider.clone();
-    let cli_startup = st
-        .shared
-        .harness
-        .providers
-        .startup_status_for(&active_provider);
-    let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
-    let compact_output_visible = is_compact_output_visible(
-        &live.output_text,
-        live.output_updated_at,
-        st.dismissed_output_at,
-    );
-    let detailed_output_fresh = live.output_updated_at.is_some_and(|at| {
-        st.dismissed_output_at != Some(at)
-            && !live.output_text.trim().is_empty()
-            && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
-    });
-    let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
-    let output_active = if pref_compact {
-        compact_output_visible
-    } else {
-        detailed_output_fresh
-    };
-    let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
-    let speaking = listening
+    rows.speaking = listening
         && (!voice.partial_transcript.trim().is_empty()
             || voice.rms_level > 0.014
             || st.wave.iter().any(|&v| v > 0.18));
-    let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
-    let rows = NotchRows {
-        speech: &speech,
-        flash: live.action_flash.as_ref().and_then(|(start, last, label)| {
-            let strength = flash_strength(start.elapsed().as_secs_f32(), last.elapsed().as_secs_f32());
-            (strength > 0. && matches!(live.activity, Activity::Acting | Activity::Idle)
-                && !st.tracking_mouse && st.expanded_row.is_none()
-                && !st.shared.hub.is_cancelled()).then_some((label.as_str(), strength))
-        }),
-        activity: live.activity,
-        clock: &live.output_clock,
-        seconds: st.animation_origin.elapsed().as_secs_f32() % 60.0,
-        thinking: &live.thinking_text,
-        tools: &live.tool_text,
-        tool_history: &live.tool_history,
-        output: &live.output_text,
-        show_compact_output: compact && compact_output_visible,
-        partial: voice.partial_transcript.trim(),
-        network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
-        cli_startup: cli_startup.as_deref(),
-        speaking,
-        compact,
-        running: live.running,
-        listening,
-    };
     let flashing = st.stop_flash_until.is_some_and(|until| Instant::now() < until);
     if let Some(frame) = paint_notch(
         st.anim_progress,

@@ -313,7 +313,7 @@ pub fn capture_snippet_sized(
         let cap_w = max_dim.clamp(200, 1920);
         let cap_h = ((cap_w as u64 * 9) / 16).max(cap_w as u64 * 3 / 4).min(1080) as u32;
         let (hi_w, hi_h) = fit_dimensions(width as u32, height as u32, cap_w, cap_h.max(cap_w));
-        let bgra = capture_scaled_bgra(
+        let mut rgba = capture_scaled_bgra(
             target_hwnd,
             left,
             top,
@@ -322,13 +322,7 @@ pub fn capture_snippet_sized(
             hi_w as i32,
             hi_h as i32,
         )?;
-        let mut rgba = vec![0u8; (hi_w * hi_h * 4) as usize];
-        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 255;
-        }
+        bgra_to_opaque_rgba(&mut rgba);
 
         if let Some(raw_path) = save_path.map(str::trim).filter(|s| !s.is_empty()) {
             let path: PathBuf = if raw_path.eq_ignore_ascii_case("auto") {
@@ -349,8 +343,8 @@ pub fn capture_snippet_sized(
                 }
                 p
             };
-            let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-                ImageBuffer::from_raw(hi_w, hi_h, rgba.clone())
+            let img: ImageBuffer<Rgba<u8>, _> =
+                ImageBuffer::from_raw(hi_w, hi_h, rgba.as_slice())
                     .ok_or_else(|| anyhow!("failed to build snippet PNG buffer"))?;
             img.save(&path)
                 .with_context(|| format!("failed to save snippet PNG to {}", path.display()))?;
@@ -368,6 +362,13 @@ pub fn capture_snippet_sized(
         copied_to_clipboard,
         saved_path,
     })
+}
+
+fn bgra_to_opaque_rgba(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
 }
 
 /// Hardware/GDI downscale directly from the DWM desktop DC into a compact `out_w x out_h` DIB.
@@ -502,6 +503,13 @@ pub(crate) fn capture_scaled_bgra(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippet_conversion_keeps_rgb_and_discards_unused_gdi_alpha() {
+        let mut pixels = [0, 65, 255, 0, 42, 199, 91, 78];
+        bgra_to_opaque_rgba(&mut pixels);
+        assert_eq!(pixels, [255, 65, 0, 255, 91, 199, 42, 255]);
+    }
 
     #[test]
     fn parses_sub_480p_resolutions_and_preserves_aspect_ratio() {

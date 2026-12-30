@@ -152,6 +152,9 @@ impl ReadinessCache {
             let mut guard = self.inflight.lock();
             if let Some(existing_rx) = guard.get(&key) {
                 follower_rx = Some(existing_rx.clone());
+            } else if self.fresh_ready(&key, ttl).is_some() {
+                // A previous leader may have finished since the first cache lookup.
+                return Ok((0, true));
             } else {
                 let (tx, rx) = watch::channel(None);
                 guard.insert(key.clone(), rx);
@@ -178,8 +181,10 @@ impl ReadinessCache {
         }
         impl Drop for InflightCleanup {
             fn drop(&mut self) {
-                self.map.lock().remove(&self.key);
                 if let Some(tx) = self.tx.take() {
+                    // Only a cancelled leader owns the slot here. A completed
+                    // probe may have already been replaced by a retry.
+                    self.map.lock().remove(&self.key);
                     let _ = tx.send(Some(Err("Readiness probe cancelled.".into())));
                 }
             }

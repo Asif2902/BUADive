@@ -1,8 +1,8 @@
 //! Concurrent session preparation (DIVE2.md §1 / Skydive-Neo).
 //!
 //! Overlaps foreground UIA snapshot capture, scoped provider readiness verification, and
-//! lightweight network health checking the moment activation or filler speech begins —
-//! skipping work that is already fresh and cancelling cleanly on Stop.
+//! lightweight network health checking for an explicit desktop preflight.
+//! Skip fresh work and cancel cleanly on Stop.
 
 use buadive_core::{AppConfig, NetworkSnapshot, SteeringHub};
 use buadive_providers::ProviderEngine;

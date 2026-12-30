@@ -194,6 +194,215 @@ async fn streams_jsonl_actions_once_reuses_readiness_cache_and_records_metrics()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn voice_checks_and_protected_window_requests_never_need_a_planner_or_shortcut() {
+    use buadive_core::{steer::{ForegroundTarget, SpeechTiming}, SteerEvent};
+    use std::time::Instant;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hub = SteeringHub::new();
+    let traces = TraceStore::new();
+    let harness = AgentHarness::new(
+        ProviderEngine::new(),
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        traces.clone(),
+        hub.clone(),
+    );
+    let mut cfg = AppConfig::default();
+    cfg.provider = ProviderKind::OpenAiByok;
+    cfg.model = "offline-test".into();
+    cfg.byok.openai_base_url = format!("http://{addr}");
+    cfg.byok.openai_api_key = "test-key".into();
+    cfg.animate_cursor = false;
+    cfg.controller_observation_mode = false;
+    cfg.network_health_monitoring = false;
+    let mut events = hub.subscribe();
+    let replay = async {
+        harness.prepare_for_listening(&cfg).await;
+        let mut previous = None;
+        for (index, (text, reply, state)) in [
+            ("Hello, what's up?", "here", VerificationState::Verified),
+            ("Are you here?", "here", VerificationState::Verified),
+            ("Can you see my screen and can you hear me?", "voice is coming through", VerificationState::Verified),
+            ("Close down", "Which window", VerificationState::Uncertain),
+            ("Don't close the window", "leave the window", VerificationState::Verified),
+            ("Can you minimize?", "active window changed", VerificationState::Blocked),
+            ("Can you see my screen and can you minimize the application?", "active window changed", VerificationState::Blocked),
+            ("Close BUA Dive", "active window changed", VerificationState::Blocked),
+        ].into_iter().enumerate() {
+            let now = Instant::now();
+            let mut input = SteerEvent::voice_final(text, text.split_whitespace().count())
+                .in_session(1).in_utterance(index as u64 + 1);
+            // Never point at a real desktop window. An invalid HWND must fail
+            // locally even when the saved process ID is our own.
+            input.speech_target = Some(ForegroundTarget { hwnd: 0, pid: std::process::id() });
+            input.speech_timing = Some(SpeechTiming {
+                onset: now - Duration::from_millis(1500),
+                last_voiced: now - Duration::from_millis(800),
+                recognized: now,
+            });
+            let out = harness.run_with_events(input, cfg.clone(), None, previous.as_ref(), &mut events).await.unwrap();
+            assert_eq!(out.success, state != VerificationState::Blocked, "{text}: {}", out.summary);
+            assert!(out.summary.contains(reply), "{text}: {}", out.summary);
+            let trace = traces.get_run(&out.run_id).unwrap();
+            assert_eq!(trace.goal, text);
+            assert_eq!(trace.metrics.verification_state, state);
+            assert_eq!(trace.session_model_calls, 0);
+            assert_eq!(trace.metrics.model_calls, 0);
+            assert_eq!(trace.metrics.local_actions, 0);
+            assert_eq!(trace.metrics.screenshot_bytes, 0);
+            assert_eq!(trace.metrics.final_transcript_ms, Some(1500));
+            assert!(trace.metrics.speech_end_to_reply_ms.unwrap() >= 800);
+            assert!(trace.metrics.first_dispatch_ms.is_none());
+            assert!(trace.events.iter().all(|e| !matches!(e.kind, TraceEventKind::ToolCall
+                | TraceEventKind::ReadinessCheck | TraceEventKind::ModelThought | TraceEventKind::StreamAction
+                | TraceEventKind::DomSnapshot)));
+            previous = Some(out);
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = listener.accept() => panic!("a local request contacted the model"),
+        result = tokio::time::timeout(Duration::from_secs(6), replay) => result.expect("local replay timed out"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retraction_or_corrected_transcript_preempts_a_silent_provider() {
+    use buadive_core::{steer::ForegroundTarget, SteerEvent, SteerSignal};
+    for (waiting_for_check, hold_first) in [(true, false), (true, true), (false, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = SteeringHub::new();
+        let traces = TraceStore::new();
+        let harness = AgentHarness::new(
+            ProviderEngine::new(),
+            ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+            traces.clone(),
+            hub.clone(),
+        );
+        let mut cfg = AppConfig::default();
+        cfg.provider = ProviderKind::OpenAiByok;
+        cfg.model = "isolated".into();
+        cfg.byok.openai_base_url = format!("http://{}", listener.local_addr().unwrap());
+        cfg.byok.openai_api_key = "test-key".into();
+        cfg.animate_cursor = false;
+        cfg.network_health_monitoring = false;
+        cfg.controller_observation_mode = false;
+        let mut events = hub.subscribe();
+        let mut initial = if waiting_for_check {
+            SteerEvent::voice_final("Close this window", 3)
+        } else {
+            SteerEvent::voice_partial("Can you mimic", "Can you mimic", 3)
+        }.in_session(123).in_utterance(1);
+        // No real window and no valid model response, even on a regression.
+        initial.speech_target = Some(ForegroundTarget::default());
+        let run = harness.run_with_events(initial, cfg, None, None, &mut events);
+        tokio::pin!(run);
+        let accept = async {
+            let mut reader = BufReader::new(listener.accept().await.unwrap().0);
+            let body = read_http_request(&mut reader).await;
+            assert_eq!(body.contains("Connection check only"), waiting_for_check);
+            reader
+        };
+        // Keep the socket open but never send a reply.
+        let _silent_connection = tokio::select! {
+            _ = &mut run => panic!("run ended before the correction"),
+            r = tokio::time::timeout(Duration::from_secs(8), accept) => r.unwrap(),
+        };
+        let utterance = if waiting_for_check { 2 } else { 1 };
+        if hold_first {
+            hub.set_paused(true);
+            hub.send(SteerEvent::voice_partial("Actually,", "Actually,", 1)
+                .in_session(123).in_utterance(utterance).with_signal(SteerSignal::Hold));
+        }
+        let (text, expected) = match (waiting_for_check, hold_first) {
+            (true, true) => ("Actually, do not close this window", "leave the window"),
+            (true, false) => ("Don't close it", "leave the window"),
+            (false, _) => ("Can you hear me?", "voice is coming through"),
+        };
+        hub.send(SteerEvent::voice_final(text, text.split_whitespace().count())
+            .in_session(123).in_utterance(utterance)
+            .with_signal(buadive_voice::steerer::classify_final_speech_signal(text)));
+        let out = tokio::select! {
+            _ = listener.accept() => panic!("made another provider request for the correction"),
+            r = tokio::time::timeout(Duration::from_secs(3), &mut run) => r.unwrap().unwrap(),
+        };
+        assert!(out.success && out.summary.contains(expected), "{text}: {}", out.summary);
+        let trace = traces.get_run(&out.run_id).unwrap();
+        assert_eq!(trace.goal, text);
+        assert!(!hub.is_paused());
+        assert!(trace.metrics.first_dispatch_ms.is_none());
+        assert!(!trace.events.iter().any(|e| e.tool_name.is_some()
+            || matches!(e.title.as_str(), "Paused task" | "Resuming task")));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn speech_and_activation_share_one_check_and_never_retry_on_a_different_window() {
+    use buadive_core::{steer::ForegroundTarget, SteerEvent};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (received, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(sock);
+        let body = read_http_request(&mut reader).await;
+        assert!(body.contains("Connection check only"));
+        assert!(!body.contains("close this application"));
+        received.send(()).unwrap();
+        resume.await.unwrap();
+        let mut sock = reader.into_inner();
+        let data = sse_chunk(r#"{"done":"READY"}"#);
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{data}data: [DONE]\n\n");
+        sock.write_all(response.as_bytes()).await.unwrap();
+        // No planner endpoint. A retry anywhere along the path fails the test.
+    });
+    let hub = SteeringHub::new();
+    let traces = TraceStore::new();
+    let harness = AgentHarness::new(
+        ProviderEngine::new(),
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        traces.clone(),
+        hub.clone(),
+    );
+    let mut cfg = AppConfig::default();
+    cfg.provider = ProviderKind::OpenAiByok;
+    cfg.model = "loopback".into();
+    cfg.byok.openai_base_url = format!("http://{addr}");
+    cfg.byok.openai_api_key = "test-key".into();
+    cfg.animate_cursor = false;
+    cfg.controller_observation_mode = false;
+    cfg.network_health_monitoring = false;
+    let mut events = hub.subscribe();
+    let mut input = SteerEvent::voice_final("Would you, can you close this application?", 7);
+    // A deliberately impossible target. Never operate on the test runner's desktop.
+    input.speech_target = Some(ForegroundTarget::default());
+    let prepare = harness.prepare_for_activation(&cfg);
+    let run = async {
+        waiting.await.unwrap();
+        let first = harness.run_with_events(input.clone(), cfg.clone(), None, None, &mut events);
+        tokio::pin!(first);
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("dispatched before the readiness check completed"),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => release.send(()).unwrap(),
+        }
+        first.await.unwrap()
+    };
+    let (_, first) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(prepare, run) }).await.unwrap();
+    server.await.unwrap();
+    let second = harness.run_with_events(input, cfg, None, None, &mut events).await.unwrap();
+    for result in [first, second] {
+        assert!(!result.success && result.summary.contains("Window changed"), "{}", result.summary);
+        let metrics = traces.get_run(&result.run_id).unwrap().metrics;
+        assert_eq!(metrics.verification_state, VerificationState::Blocked);
+        assert_eq!(metrics.model_calls, 0);
+        assert!(metrics.first_effect_ms.is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unreachable_endpoint_blocks_local_launch_with_clear_network_diagnosis() {
     let hub = SteeringHub::new();
     let traces = TraceStore::new();

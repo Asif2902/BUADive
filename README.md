@@ -34,7 +34,7 @@ Your provider’s model access, quotas and charges still apply. If you choose an
 
 Open **Settings → Providers → + Add provider**. Choose Codex, Claude or Antigravity, name the account, then choose **Sign in**. The vendor CLI opens its own login window. Select **Default** to return to the login you already use on this PC. Each named account has a separate CLI directory, model and reasoning effort.
 
-For an API connection, choose **OpenAI compatible**, **Anthropic** or **Gemini**. Set the model ID, endpoint and key in **Model**, then choose **Test API**. API keys are saved in the local configuration file. Keep that file private.
+For an API connection, choose **OpenAI compatible**, **Anthropic** or **Gemini**. Set the model ID, endpoint and key in **Model**, then choose **Test API**. Use a trusted HTTPS endpoint for remote services. This Windows build protects saved API keys for your Windows account using [DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata). Existing plaintext keys are protected when you next save settings. If you move the configuration to another machine or account, you may need to re-enter your keys.
 
 **Sign out** asks for confirmation. Signing out of **Default** affects other apps using that same CLI login. **Remove** forgets a named connection in BUA Dive and leaves its local CLI files in place. Sign out first if you want to disconnect the login.
 
@@ -46,10 +46,12 @@ If the model is slow, the notch reports the wait after six seconds. A connection
 
 ## How it works
 
-BUA Dive saves time by deciding which work Windows can do locally and which decisions need a model. Before the first local action in a run, the selected model must answer a short readiness check. This request can add latency and count against your provider quota. A model-planned run uses its first valid plan as the check. A drawing can take a whole sequence of actions before the agent checks its work.
+BUA Dive answers greetings, microphone checks and basic active-window questions locally. It can also operate its own title bar when you finish a clear command with the companion in front. For local actions in other applications, it checks the selected provider when there is no fresh acknowledgement. That request can add latency and count against your provider quota. For work planned by the model, its first valid plan serves as the check.
 
 | What you ask for | What runs under the hood |
 | --- | --- |
+| “Can you see my screen and hear me?” | The [local recognizer](crates/buadive-core/src/quick.rs) uses the active app name and whether the request came from voice or text. Questions about screen contents still need a model. |
+| “Minimize this window” | BUA Dive checks that the original window is still in front. For its own window it uses Windows controls directly. A failed focus check stops the request. |
 | “Open Downloads” | The [local command router](crates/buadive-agent/src/local.rs) recognizes a clear destination and opens it locally after the model check. |
 | “Select the Save button” | [Windows UI Automation](crates/buadive-uia/src/types.rs) gives the model a compact, DOM-like list of controls with short IDs, positions, state and supported actions. Rust can invoke the control directly. |
 | “Wait until Uploading disappears” | [Semantic waits](crates/buadive-agent/src/executor.rs) check a specific element, value or phrase locally. The model can move on as soon as the condition is observed, without spending turns asking if the screen changed. |
@@ -57,7 +59,7 @@ BUA Dive saves time by deciding which work Windows can do locally and which deci
 
 ### Three words at a time
 
-The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn.
+The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Clear commands such as “Open Calculator” can start early. Other requests wait for the recognizer to agree on the opening words or finish the sentence. Once the task starts, BUA Dive sends the **sentence so far** about every three words. Window commands wait for the final transcript so that “close this window after saving” keeps its condition.
 
 ### Interrupt a task and come back to it
 
@@ -99,30 +101,41 @@ The notch distinguishes **Thinking**, **Acting**, **Reading**, **Watching** and 
 
 Try **“Show me where Report.pdf is”** or **“Where is ‘payment due’ written?”** A single matching visible control or line of text gets a click-through outline and label. If the match is unclear, the agent can inspect the screen or ask you to narrow it down.
 
-Open the companion timeline to inspect the utterance, steering updates, UI snapshots, tool calls, results and timings. Copy a step or export the run as Markdown or JSON.
+Open the companion timeline to inspect the utterance, steering updates, UI snapshots, tool calls, results and timings. The header shows the latest command. When speech timing is available, it measures the gap from the last detected speech to dispatch or reply. The sidebar totals active time across the conversation. The JSON export keeps the latest command’s metrics separate from cumulative time and model calls.
 
 ## Install on Windows x64
 
+If you have the optimized local build, open `artifacts\buadive.exe` directly. On a fresh profile, choose **Install Nemotron** for English or **Continue with text**. The optional `voice-cache` folder beside the executable holds the speech downloads. Installation verifies the size and SHA-256 of each file and uses the original download source when a file is missing or fails verification. Voice runs from the per-user installation folder. Portable copies check for updates only when you ask. Installing an upstream release opens a separate build that may lack local changes.
+
+### Installing a published release
+
 1. Download **BUA-Dive-Setup.exe** from [Releases](https://github.com/AliSharjeell/BUADive/releases) when available, or [build from source](#developer-quick-start). Quit any earlier instance first, from the tray icon if its window is closed.
 2. Open the installer. It copies the app to `%LOCALAPPDATA%\Programs\BUA Dive`, adds **BUA Dive** to Start and opens the welcome screen. The installed app runs without a Rust toolchain.
-3. Choose **Install voice** or continue with text. The full voice pack (about 318 MiB) includes **Moonshine Medium Streaming (Q8_0)** for local English transcription and **Silero VAD** to detect when you start and stop speaking. The installer verifies SHA-256 hashes for both models, transcribe.cpp and ONNX Runtime before installing them in `%LOCALAPPDATA%\BUADive-Computer\voice-0.6`.
+3. Install the offered speech model or choose **Continue with text**. This build defaults to [Nemotron Speech Streaming English 0.6B Q8_0](https://huggingface.co/handy-computer/nemotron-speech-streaming-en-0.6b-gguf) on a new profile. The full download is about 731 MiB, including Silero VAD to detect when you start and stop speaking. Setup verifies SHA-256 hashes for both models, transcribe.cpp and ONNX Runtime before installing them in `%LOCALAPPDATA%\BUADive-Computer\voice-0.6`.
 4. Choose one provider and sign in using its own interface. Onboarding offers Codex and Antigravity. **Settings → Providers** also offers Claude Code, OpenCode and setup guides for other tools. The install buttons use Windows Package Manager and accept its package and source agreements. Windows may ask to approve runtime dependencies. If WinGet is missing, install Microsoft App Installer when prompted, then retry. For direct API access, enter your key in **Controls** and select a matching model. Keys are saved in the local configuration file.
 
-Speech recognition runs locally. Model-based commands send the transcript, relevant screen context and requested screenshots to the selected provider. Only use the app on content you are comfortable sharing. The installer is unsigned.
+Speech recognition runs locally. Model-based commands send the transcript, relevant screen context and requested screenshots to the selected provider. The agent can interact with desktop apps and run commands under your account. Keep `%APPDATA%\BUADive-Computer` private. The latest trace in `logs\latest-trace.md` can contain commands, screen text and results. Review traces before sharing them. The installer is unsigned.
 
-### Speak Russian
+### Choose a speech model
 
-Open **Settings → Voice → Speech language** and pick **Russian + English**. BUA Dive downloads [GigaAM v4](https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf) (243 MiB, MIT) and checks its SHA-256 hash. Stop, scrolling, tab control and opening common apps also work in Russian without a model turn: “Стоп”, “Прокрути вниз”, “Закрой вкладку”, “Открой калькулятор”. The provider receives your original words.
+Open **Settings → Voice → Speech model**. All three choices transcribe on your PC. Selecting a speech model leaves your task provider unchanged. Installed models can be selected again without downloading them. With the speech runtime installed, BUA Dive only needs to download the selected model to `%LOCALAPPDATA%\BUADive-Computer\models`.
+
+- **Nemotron** streams English speech. The model is about 696 MiB and uses the [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).
+- **Moonshine Medium** is a smaller English option at about 282 MiB.
+- [**GigaAM v4**](https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf) supports Russian and English (243 MiB, MIT). Local commands include “Стоп”, “Прокрути вниз”, “Закрой вкладку” and “Открой калькулятор”. The provider receives your original words.
 
 ## Using BUA Dive
 
+- **Settings → Voice → Prefer GPU for speech** uses Vulkan when available. New profiles prefer the GPU and existing CPU choices stay in effect. Speech recognition falls back to the CPU if GPU initialization or the silent startup check fails. Switch the setting off to keep the GPU free for other apps. The same speech model, steering intervals and speech detection threshold are used on both paths.
 - Press **Alt+Shift+Space** to toggle listening. Change it in **Settings → Controls** and click **Save**. Try `Ctrl+Shift+K`. If Windows rejects the shortcut, the current binding stays active. Right-click the tray icon to open or quit the app.
 - To keep the top notch off screen, turn on **Settings → Controls → Hide notch**. Shortcuts, the tray icon and **Esc** still work. Replies appear in the app's timeline.
 - To keep BUA Dive running when you close its window, turn on **Settings → Controls → Close to tray**. Both settings are off by default.
 - Launching BUA Dive while it is already running shows the running window instead of starting a second copy.
 - Listening continues across pauses. One mic session shares a timeline until Stop, a session change or a provider switch. Muting leaves the task running. Use **Stop** on the notch or **Esc** to cancel the task.
 - The agent cursor is a visual overlay. UI Automation can activate controls directly. Native clicks, scrolling, drawing and dragging can temporarily move the Windows pointer. Keyboard shortcuts and fallback typing use desktop focus. Avoid competing input during a gesture.
-- Open **Settings → Updates** to check manually. BUA Dive checks public GitHub releases at launch and every six hours. It stages newer stable installers with a matching GitHub SHA-256 digest. Installed builds apply them on normal exit or when you choose **Install and restart**. Portable builds only install on explicit restart. Updates do not change your settings or voice files.
+- The microphone button and keyboard shortcut can start a cold provider process. Turning on the mic by itself sends no model prompt. If BUA Dive cannot find your provider, use **Settings → Model** to choose one you have set up.
+- Try “Are you here?” or “Minimize this window.” Keep the intended window active while speaking. “Close down” asks which window you mean. “Close this window” sends a normal close request and leaves any save prompt for you.
+- In a portable copy, **Settings → Updates → Check now** checks release information only. Choose **Download upstream version** to download it, then **Install upstream version and restart** to open the separate installation. Quitting the portable app discards a staged download. Installed copies check at launch and every six hours, then apply a verified release on normal exit or when you choose **Install and restart**. Both paths require a matching GitHub SHA-256 digest.
 - To remove the app, exit it and delete the per-user installation folder and Start menu shortcut. Your settings in `%APPDATA%\BUADive-Computer` and optional local speech files are separate.
 
 ## Workspace Crates
@@ -133,7 +146,7 @@ Open **Settings → Voice → Speech language** and pick **Russian + English**. 
 | `buadive-uia` | Native Windows UI Automation (UIA) DOM extractor, live browser tab discovery/switching (Dia, Chrome, Edge, Brave, Firefox), Chromium/Electron accessibility wake-up, bounded modal-safe pattern executor, and live event watcher |
 | `buadive-cursor` | Win32 cursor overlay, native input, screen annotation, clipboard, app discovery, screenshots and visual change detection |
 | `buadive-providers` | Persistent warm sessions for ACP (`agy acp`, `opencode acp`, Cursor, Kiro), `codex app-server`, Claude `stream-json`, streaming HTTP/2 BYOK clients, full BYOS CLI discovery, and balanced-brace JSON decision parser |
-| `buadive-voice` | WASAPI microphone capture via `cpal`, Silero speech detection, Moonshine Medium Streaming via `transcribe.dll`, and live steering roughly every three words |
+| `buadive-voice` | WASAPI microphone capture via `cpal`, Silero speech detection, local Nemotron, Moonshine or GigaAM recognition via `transcribe.dll`, and live steering roughly every three words |
 | `buadive-agent` | OpenBUA-inspired DOM-first computer-use agent loop, mid-flight steering merger, recovery guardrails, and out-of-process Win32 sandbox test target |
 | `buadive-app` | Dynamic Notch overlay, system tray, global hotkey (`Alt+Shift+Space`), full Companion Observability App, and CLI benchmark runner |
 
@@ -146,7 +159,10 @@ cargo build --locked --release --workspace
 # Launch BUA Dive with the notch, tray and companion app
 .\target\release\buadive.exe
 
-# Run local tests without sending a desktop snapshot to a model
+# Benchmark generated audio, text, overlay and timeline data without using the desktop or network
+cargo run --locked --release -p buadive-app --example local_perf
+
+# Use a disposable desktop for these tests. Some send real wheel and Escape input.
 cargo test --locked --workspace
 .\target\release\buadive.exe test-suite --mode native
 
@@ -165,12 +181,20 @@ cargo test --locked -p buadive-cursor --test overlay -- --ignored
 # Probe all installed BYOS subscription CLIs & discover live models
 .\target\release\buadive.exe providers --discover
 
-# Check the configured speech model (Moonshine Medium Streaming by default) and feed a short audio buffer
+# Check the configured speech model and feed a short audio buffer
 .\target\release\buadive.exe test-stt
 
 # Render headless PNG screenshots of the Rune Companion UI (`timeline`, `models`, `tests`)
 .\target\release\buadive.exe snap --out timeline.png --tab timeline
 .\target\release\buadive.exe snap --out notch.png --tab notch
+```
+
+### Building with MinGW on Windows x64
+
+With the pinned GNU Rust toolchain, MinGW-w64 GCC and `windres` available, this command builds the portable executable in `target\release`. Limiting parallel compilation reduces peak memory use on laptops. The explicit toolchain name leaves your Rust default unchanged.
+
+```powershell
+cargo +1.99.1-x86_64-pc-windows-gnu build --locked --release -j 2 -p buadive-app --bin buadive
 ```
 
 ## Packaging and releases

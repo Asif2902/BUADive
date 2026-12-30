@@ -1374,6 +1374,11 @@ fn exec_scroll(
     })
 }
 
+/// A window-level request needs no accessibility tree or enumeration of other apps.
+pub fn foreground_info() -> WindowInfo {
+    window_info_from_hwnd(unsafe { GetForegroundWindow() }, true)
+}
+
 pub fn window_info_from_hwnd(hwnd: HWND, is_foreground: bool) -> WindowInfo {
     if hwnd.0.is_null() {
         return WindowInfo::default();

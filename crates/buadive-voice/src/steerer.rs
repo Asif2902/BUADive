@@ -21,12 +21,16 @@ pub struct IncrementalWordSteerer {
     has_started: bool,
     revision: u64,
     prepared_emitted: bool,
+    hold_emitted: bool,
+    // The first Moonshine hypothesis can be completely rewritten. Only
+    // track a short prefix, and never carry it between utterances.
+    provisional_head: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteerDecision {
     None,
-    /// Filler speech detected ("Uh, can you...") -> prepare readiness & screen concurrently with 0 LLM turns.
+    /// Filler speech can warm a cold CLI without sending a model request.
     PrepareSession {
         raw: String,
     },
@@ -62,6 +66,8 @@ impl IncrementalWordSteerer {
             has_started: false,
             revision: 0,
             prepared_emitted: false,
+            hold_emitted: false,
+            provisional_head: String::new(),
         }
     }
 
@@ -70,6 +76,8 @@ impl IncrementalWordSteerer {
         self.has_started = false;
         self.revision = 0;
         self.prepared_emitted = false;
+        self.hold_emitted = false;
+        self.provisional_head.clear();
     }
 
     pub fn revision(&self) -> u64 {
@@ -91,13 +99,25 @@ impl IncrementalWordSteerer {
         if trimmed.is_empty() {
             return (SteerDecision::None, SteerSignal::Speech);
         }
-        let signal = classify_speech_signal(trimmed);
+        let signal = if buadive_core::quick::recognize(trimmed)
+            == Some(buadive_core::quick::QuickRequest::LeaveWindowAlone)
+        {
+            // Pause an outstanding window action as soon as we hear a
+            // retraction. Only the verified final transcript can act.
+            SteerSignal::Hold
+        } else {
+            classify_speech_signal(trimmed)
+        };
         match signal {
             SteerSignal::Stop => {
                 self.revision += 1;
                 return (SteerDecision::Stop { raw: trimmed.to_string() }, SteerSignal::Stop);
             }
             SteerSignal::Hold => {
+                if self.hold_emitted {
+                    return (SteerDecision::None, SteerSignal::Hold);
+                }
+                self.hold_emitted = true;
                 self.revision += 1;
                 return (SteerDecision::Hold { raw: trimmed.to_string() }, SteerSignal::Hold);
             }
@@ -136,6 +156,25 @@ impl IncrementalWordSteerer {
             _ => {}
         }
 
+        if !require_word_boundary && !self.has_started && signal == SteerSignal::Speech {
+            // An isolated hypothesis such as "Can you mimic me?" can become
+            // "Can you minimize?" one decode later. Let clear desktop verbs
+            // through immediately. For other starts, require agreement on the
+            // first few words or wait for the final transcript.
+            let lower = trimmed.to_ascii_lowercase();
+            let mut words = lower.split_whitespace().map(|w| w.trim_matches(['.', ',', '!', '?']));
+            let lead = words.clone().find(|w| !is_filler_word(w) && !matches!(*w, "hello" | "hi"));
+            let direct = matches!(lead, Some("open" | "launch" | "start" | "switch" | "scroll"
+                | "draw" | "create" | "find" | "search" | "click" | "press" | "type"
+                | "write" | "highlight" | "annotate" | "play" | "show" | "select"));
+            let head = words.by_ref().take(3).collect::<Vec<_>>().join(" ");
+            let stable = self.provisional_head == head;
+            self.provisional_head = head;
+            if !direct && !stable {
+                return (SteerDecision::None, signal);
+            }
+        }
+
         let decision = self.on_partial(raw_text, require_word_boundary);
         if matches!(decision, SteerDecision::EmitPartial { .. }) {
             self.revision += 1;
@@ -171,6 +210,26 @@ impl IncrementalWordSteerer {
         }
         if ["scratch ", "cancel ", "forget ", "drop ", "skip ", "don't ", "do not ",
             "never mind", "nevermind", "stop "].iter().any(|p| command.starts_with(p)) {
+            return SteerDecision::None;
+        }
+        // A partial "close this window" may still become "close this window
+        // after saving". Sending it also suppresses a matching final in capture.
+        // Leave this whole utterance to on_final, including typed live steering.
+        let first = lower.split_whitespace()
+            .map(|s| s.trim_matches(['.', ',', '!', '?']))
+            .find(|s| !s.is_empty() && !is_filler_word(s) && !matches!(*s, "hello" | "hi"));
+        let window_verb = |word: &str| matches!(word,
+            "close" | "quit" | "minimize" | "minimise" | "maximize" | "maximise" | "restore");
+        if first.is_some_and(window_verb)
+            || (matches!(first, Some("don't" | "dont" | "not" | "never"))
+                && lower.split_whitespace().any(window_verb))
+            || buadive_core::quick::recognize(&lower).is_some()
+            || buadive_core::quick::speech_fragment(&lower)
+            || (matches!(first, Some("see" | "hear")) && lower.contains("you ")
+                && (lower.split_whitespace().count() <= 7 || lower.contains("you see my screen")
+                    || lower.contains("you see the screen") || lower.contains("you hear me")
+                    || lower.contains("you see my desktop")))
+        {
             return SteerDecision::None;
         }
         let all_words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
@@ -271,7 +330,8 @@ fn has_actionable_starter(words: &[String]) -> bool {
                 .collect::<String>()
                 .to_ascii_lowercase()
         })
-        .filter(|clean| !clean.is_empty() && !is_filler_word(clean))
+        .filter(|clean| !clean.is_empty() && !is_filler_word(clean)
+            && (words.len() == 1 || !matches!(clean.as_str(), "hello" | "hi")))
         .collect();
     if meaningful.is_empty() {
         return false;
@@ -330,12 +390,32 @@ fn has_actionable_starter(words: &[String]) -> bool {
 }
 
 pub fn has_actionable_text(raw: &str) -> bool {
+    if buadive_core::quick::speech_fragment(raw) { return false; }
+    if buadive_core::quick::recognize(raw).is_some() { return true; }
     let words: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
     has_actionable_content(&words)
 }
 
-/// Classifies an utterance or partial transcript into its Dive 2 steering signal.
+/// An unfinished correction pauses execution immediately. Once the speaker
+/// finishes "actually, ...", classify the new request on its own merits.
+/// An explicit wait, an incomplete correction or a bare hold stays paused.
+pub fn classify_final_speech_signal(raw: &str) -> SteerSignal {
+    let signal = classify_speech_signal(raw);
+    if signal != SteerSignal::Hold { return signal; }
+    let lower = raw.trim().to_ascii_lowercase();
+    let text = lower.strip_prefix("please ").unwrap_or(&lower).trim();
+    let Some(tail) = text.strip_prefix("actually,").or_else(|| text.strip_prefix("actually ")) else {
+        return signal;
+    };
+    match classify_speech_signal(tail.trim()) {
+        SteerSignal::PrepareSession => SteerSignal::Hold,
+        corrected => corrected,
+    }
+}
+
+/// Classifies provisional speech while the user is still talking.
 pub fn classify_speech_signal(raw: &str) -> SteerSignal {
+    if buadive_core::quick::speech_fragment(raw) { return SteerSignal::PrepareSession; }
     let clean = raw
         .trim()
         .trim_end_matches(['.', '!', '?', ','])
@@ -366,6 +446,8 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     {
         return SteerSignal::Hold;
     }
+
+    if buadive_core::quick::recognize(raw).is_some() { return SteerSignal::Speech; }
 
     if ["while that loads", "while it loads", "while that's loading", "while that is loading", "in the meantime"]
         .iter()
@@ -539,6 +621,101 @@ fn is_filler_word(clean: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_correction_holds_once_then_yields_a_complete_request() {
+        let mut s = IncrementalWordSteerer::new(3);
+        assert!(matches!(s.on_partial_adaptive("Actually,", false).0, SteerDecision::Hold { .. }));
+        for partial in ["Actually scroll down", "Actually scroll down and show me the next message"] {
+            assert_eq!(s.on_partial_adaptive(partial, false).0, SteerDecision::None);
+        }
+        let corrected = "Actually scroll down and show me the next message";
+        assert!(matches!(s.on_final(corrected), SteerDecision::Finalize { .. }));
+        assert_eq!(classify_final_speech_signal(corrected), SteerSignal::Speech);
+        assert_eq!(classify_final_speech_signal("Actually, minimize this window."), SteerSignal::Speech);
+        assert_eq!(classify_final_speech_signal("Actually stop"), SteerSignal::Stop);
+        for pause in ["Actually", "Actually, can you", "Wait", "Wait, open it", "Actually, wait"] {
+            assert_eq!(classify_final_speech_signal(pause), SteerSignal::Hold, "{pause}");
+        }
+        assert!(matches!(s.on_partial_adaptive("Don't close it", false).0, SteerDecision::Hold { .. }));
+        assert_eq!(classify_final_speech_signal("Don't close it"), SteerSignal::Speech);
+    }
+
+    #[test]
+    fn rewritten_recognizer_openings_never_become_unrelated_tasks() {
+        for (partials, complete) in [
+            (["Hello", "Hello! What is this?"], "Hello! What's up?"),
+            (["Thank you.", "Can you mimic me?"], "Can you minimize"),
+            (["It's a good idea.", "Do not quote"], "Do not close this window"),
+        ] {
+            let mut s = IncrementalWordSteerer::new(3);
+            for text in partials.into_iter().chain([complete]) {
+                assert!(!matches!(s.on_partial_adaptive(text, false).0, SteerDecision::EmitPartial { .. }), "{text}");
+            }
+            assert!(matches!(s.on_final(complete), SteerDecision::Finalize { is_initial:true, .. }));
+        }
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial_adaptive("Explain the difference ", false).0, SteerDecision::None);
+        assert!(matches!(s.on_partial_adaptive("Explain the difference between these", false).0, SteerDecision::EmitPartial { .. }));
+        s.reset();
+        assert!(matches!(s.on_partial_adaptive("Open Notepad and ", false).0, SteerDecision::EmitPartial { .. }));
+    }
+
+    #[test]
+    fn every_prefix_of_a_spoken_check_waits_for_the_complete_request() {
+        for phrase in [
+            "Hello, what's up?",
+            "Can you see my screen and can you hear me?",
+            "Can you see my screen and can you minimize the application?",
+            "Can you hear me and can you close this window?",
+            "Could you minimize the application?",
+        ] {
+            let mut s = IncrementalWordSteerer::new(3);
+            for (i, _) in phrase.match_indices(' ') {
+                for partial in [&phrase[..i], &phrase[..=i]] {
+                    let decision = s.on_partial_adaptive(partial, false).0;
+                    assert!(!matches!(decision, SteerDecision::EmitPartial { .. }), "{partial:?}");
+                }
+            }
+            assert!(matches!(s.on_final(phrase), SteerDecision::Finalize { is_initial: true, .. }));
+        }
+    }
+
+    #[test]
+    fn chatter_and_connection_checks_only_emit_once_and_fragments_never_start_tasks() {
+        let mut s = IncrementalWordSteerer::new(3);
+        for noise in ["Can use", "Can you meet", "Can you me."] {
+            assert!(!has_actionable_text(noise));
+            assert_eq!(classify_speech_signal(noise), SteerSignal::PrepareSession);
+            assert!(!matches!(s.on_partial_adaptive(noise, false).0, SteerDecision::EmitPartial { .. }));
+        }
+        for text in ["Hello, what's up?", "Hello what's up", "Are you here?", "Can you hear me?",
+            "Can you see my screen and can you hear me?", "Can you see my screen and can you Minimize the application",
+            "Minimize the application.", "Can you minimize", "Please close down the current window."] {
+            assert!(has_actionable_text(text));
+            assert_eq!(classify_speech_signal(text), SteerSignal::Speech);
+            assert_eq!(s.on_partial_adaptive(text, false).0, SteerDecision::None, "{text}");
+            assert!(matches!(s.on_final(text), SteerDecision::Finalize {is_initial:true,..}));
+        }
+        assert!(has_actionable_text("Can you meet me tomorrow?"));
+        assert!(matches!(s.on_partial("Open YouTube and find music", false), SteerDecision::EmitPartial { .. }));
+    }
+
+    #[test]
+    fn greetings_prepare_without_launching_and_window_commands_wait_for_final() {
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(classify_speech_signal("Hello!"), SteerSignal::Speech);
+        assert!(matches!(s.on_partial_adaptive("Hello, can you", false).0, SteerDecision::PrepareSession { .. }));
+        assert_eq!(s.on_partial("Hello, can you see", false), SteerDecision::None);
+        assert!(matches!(s.on_final("Hello, can you see my screen?"), SteerDecision::Finalize { .. }));
+        for text in ["Hello, can you see Notepad?", "Can you see my screen?",
+                     "Close this window.", "Would you, can you close this application?",
+                     "Please minimize this app.", "Maximize the active window.", "Close this tab after saving."] {
+            assert_eq!(s.on_partial_adaptive(text, false).0, SteerDecision::None);
+            assert_eq!(s.on_partial(text, true), SteerDecision::None);
+            assert!(matches!(s.on_final(text), SteerDecision::Finalize { is_initial: true, .. }));
+        }
+    }
 
     #[test]
     fn wait_for_the_target_before_discarding_a_task() {

@@ -42,6 +42,39 @@ pub enum SteerSource {
     SystemRecovery,
 }
 
+/// Bind a spoken reference to "this window" to the foreground at speech onset.
+/// This identity stays inside the process and is never taken from model text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ForegroundTarget {
+    pub hwnd: isize,
+    pub pid: u32,
+}
+
+impl ForegroundTarget {
+    pub fn capture() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+            let window = GetForegroundWindow();
+            let mut pid = 0;
+            if !window.0.is_null() {
+                GetWindowThreadProcessId(window, Some(&mut pid));
+            }
+            Self { hwnd: window.0 as isize, pid }
+        }
+        #[cfg(not(windows))]
+        Self::default()
+    }
+}
+
+/// Monotonic clocks stay inside the process. Never store microphone samples in a trace.
+#[derive(Clone, Copy, Debug)]
+pub struct SpeechTiming {
+    pub onset: std::time::Instant,
+    pub last_voiced: std::time::Instant,
+    pub recognized: std::time::Instant,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteerEvent {
     pub source: SteerSource,
@@ -72,6 +105,10 @@ pub struct SteerEvent {
     pub signal: SteerSignal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_onset_ms: Option<u64>,
+    #[serde(skip)]
+    pub speech_target: Option<ForegroundTarget>,
+    #[serde(skip)]
+    pub speech_timing: Option<SpeechTiming>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -93,6 +130,8 @@ impl SteerEvent {
             is_final: false,
             signal: SteerSignal::Speech,
             speech_onset_ms: None,
+            speech_target: None,
+            speech_timing: None,
             timestamp: Utc::now(),
         }
     }
@@ -114,6 +153,8 @@ impl SteerEvent {
             is_final: true,
             signal: SteerSignal::Speech,
             speech_onset_ms: None,
+            speech_target: None,
+            speech_timing: None,
             timestamp: Utc::now(),
         }
     }
@@ -135,6 +176,8 @@ impl SteerEvent {
             is_final: false,
             signal: SteerSignal::Speech,
             speech_onset_ms: None,
+            speech_target: None,
+            speech_timing: None,
             timestamp: Utc::now(),
         }
     }
@@ -156,6 +199,8 @@ impl SteerEvent {
             is_final: true,
             signal: SteerSignal::Speech,
             speech_onset_ms: None,
+            speech_target: None,
+            speech_timing: None,
             timestamp: Utc::now(),
         }
     }
@@ -177,6 +222,8 @@ impl SteerEvent {
             is_final: false,
             signal: SteerSignal::Speech,
             speech_onset_ms: None,
+            speech_target: None,
+            speech_timing: None,
             timestamp: Utc::now(),
         }
     }
@@ -198,6 +245,8 @@ impl SteerEvent {
             is_final: false,
             signal: SteerSignal::PrepareSession,
             speech_onset_ms: None,
+            speech_target: None,
+            speech_timing: None,
             timestamp: Utc::now(),
         }
     }
@@ -286,11 +335,22 @@ impl SteerEvent {
     }
 
     pub fn extends(&self, earlier: &Self) -> bool {
+        // A recognizer may change "Open Notepad." to "open Notepad, and …"
+        // as more speech arrives. Preserve punctuation for typed input.
+        let voice = earlier.source == SteerSource::VoicePartial
+            && matches!(self.source, SteerSource::VoicePartial | SteerSource::VoiceFinal);
         !earlier.is_final && self.utterance.is_some()
             && self.utterance == earlier.utterance && self.session == earlier.session
             && self.word_count > earlier.word_count
             && earlier.text.split_whitespace().zip(self.text.split_whitespace())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                .enumerate().all(|(i, (a, b))| {
+                    if voice && i + 1 == earlier.word_count {
+                        a.trim_end_matches(['.', ',', '!', '?'])
+                            .eq_ignore_ascii_case(b.trim_end_matches(['.', ',', '!', '?']))
+                    } else {
+                        a.eq_ignore_ascii_case(b)
+                    }
+                })
     }
 
     pub fn is_user_intent(&self) -> bool {
@@ -410,6 +470,9 @@ fn continuations_exclude_corrections_and_fresh_utterances() {
         .in_session(1).in_utterance(2);
     let more = SteerEvent::voice_final("open youtube and search", 4).in_session(1).in_utterance(2);
     assert!(more.extends(&first));
+    let spoken = SteerEvent::voice_partial("Open YouTube.", "Open YouTube.", 2)
+        .in_session(1).in_utterance(2);
+    assert!(more.extends(&spoken));
     assert!(!more.in_utterance(3).extends(&first));
     assert!(!SteerEvent::voice_final("Open Spotify and search", 4)
         .in_session(1).in_utterance(2).extends(&first));

@@ -5,7 +5,7 @@ use crate::ring::AudioRingBuffer;
 use crate::silero::VadEngine;
 use crate::speaker::{SpeakerProfile, SpeakerVerifier};
 use crate::speech_out::SpeechFeedbackGuard;
-use crate::steerer::{classify_speech_signal, IncrementalWordSteerer, SteerDecision};
+use crate::steerer::{classify_final_speech_signal, IncrementalWordSteerer, SteerDecision};
 use anyhow::{anyhow, Result};
 use buadive_core::{SteerEvent, SteerSignal, SteeringHub, VoiceConfig};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -78,7 +78,7 @@ fn select_input_device(preferred: Option<&str>) -> Result<cpal::Device> {
 }
 
 /// Manages true always-listening local WASAPI microphone capture, anti-aliased 16 kHz resampling,
-/// Moonshine Medium / local streaming STT (`transcribe.dll`), pre-speech buffered VAD,
+/// local streaming STT (`transcribe.dll`), pre-speech buffered VAD,
 /// and live ~3-word mid-flight steering into `SteeringHub`.
 #[derive(Clone)]
 pub struct VoiceEngine {
@@ -165,6 +165,18 @@ impl VoiceEngine {
         self.ui_state.read().clone()
     }
 
+    /// Idle windows only need readiness/error changes. Pass None during recording
+    /// to include the current waveform and transcript on every refresh.
+    pub fn ui_state_since(&self, previous: Option<&(bool, Option<String>, String)>) -> Option<VoiceUiState> {
+        let state = self.ui_state.read();
+        if previous.is_some_and(|(ready, error, backend)| {
+            *ready == state.ready && *error == state.last_error && *backend == state.backend_label
+        }) {
+            return None;
+        }
+        Some(state.clone())
+    }
+
     pub fn shutdown(&self) {
         self.listening_flag.store(false, Ordering::SeqCst);
         let _ = self.tx.send(VoiceCmd::Shutdown);
@@ -187,6 +199,12 @@ fn run_voice_worker(
         else {
             break;
         };
+        // The old stream and microphone have been dropped. Advertise readiness
+        // again only once the replacement decoder passes its startup check.
+        *ui.write() = VoiceUiState {
+            backend_label: "Loading speech model…".into(),
+            ..Default::default()
+        };
         cfg = next;
     }
 }
@@ -201,7 +219,11 @@ fn run_with_config(
     speech_guard: &SpeechFeedbackGuard,
 ) -> Option<VoiceConfig> {
     speech_guard.set_mode(cfg.feedback_mode);
-    let profile = SpeakerProfile::load(&SpeakerProfile::default_path());
+    let profile = if cfg.speaker_filter_enabled {
+        SpeakerProfile::load(&SpeakerProfile::default_path())
+    } else {
+        None
+    };
     let speaker_verifier = SpeakerVerifier::new(
         cfg.speaker_filter_enabled,
         cfg.speaker_threshold,
@@ -216,7 +238,7 @@ fn run_with_config(
             cfg.use_vulkan,
         ) {
             Ok(eng) => {
-                let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                let label = format!("{} · {} (transcribe.cpp {})", eng.model_label(), eng.backend_label(), eng.version());
                 tracing::info!("Local STT ready: {}", label);
                 let mut st = ui.write();
                 st.ready = true;
@@ -234,15 +256,19 @@ fn run_with_config(
         }
     } else {
         let mut st = ui.write();
+        st.ready = false;
+        st.last_error = None;
         st.backend_label = "Voice disabled in settings".into();
     }
 
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
-    let mut vad = VadEngine::load_or_fallback(
+    // Text-only sessions cannot consume VAD frames. Avoid loading ONNX Runtime
+    // until the speech model is available, including on voice-pack reload.
+    let mut vad = engine.as_ref().map(|_| VadEngine::load_or_fallback(
         Path::new(&cfg.vad_model_path),
         cfg.vad_silence_ms.clamp(380, 1100),
         32,
-    );
+    ));
 
     let mut selected_device: Option<String> = cfg.input_device.clone();
 
@@ -253,8 +279,9 @@ fn run_with_config(
 
     loop {
         if listening_flag.load(Ordering::SeqCst) {
-            let Some(ref mut stt) = engine else {
+            let (Some(stt), Some(vad)) = (engine.as_mut(), vad.as_mut()) else {
                 listening_flag.store(false, Ordering::SeqCst);
+                ui.write().listening = false;
                 continue;
             };
 
@@ -270,7 +297,7 @@ fn run_with_config(
             let res = run_continuous_listening(
                 stt,
                 &mut steerer,
-                &mut vad,
+                vad,
                 &hub,
                 &ui,
                 &listening_flag,
@@ -464,11 +491,14 @@ fn run_continuous_listening(
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
     // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
     let mut ring = AudioRingBuffer::new(48);
-    let mut utterance_pcm: Vec<f32> = Vec::with_capacity(16_000);
+    let need_speaker_audio = speaker_verifier.profile().is_some();
+    let mut utterance_pcm: Vec<f32> = Vec::new();
     let session_clock = Instant::now();
     let session = crate::steerer::next_session();
     let mut utterance = session;
     let mut utterance_onset_ms: Option<u64> = None;
+    let mut speech_target = None;
+    let mut last_voiced = session_clock;
     let mut sent_partial = String::new();
     let mut speech_epoch = hub.cancel_epoch();
     let mut stream_active = false;
@@ -477,6 +507,8 @@ fn run_continuous_listening(
     let mut quiet_frames = 0usize;
     let mut exit_reason = ListenExit::Muted;
     let silence_limit = vad.silence_limit_frames();
+    // The capture loop feeds one 512-sample frame at 16 kHz every 32 ms.
+    let frame_limit = stt.utterance_limit_ms().div_ceil(32);
 
     while listening_flag.load(Ordering::SeqCst) {
         let mut switch_now = false;
@@ -510,11 +542,11 @@ fn run_continuous_listening(
         };
 
         acc.extend_from_slice(&chunk);
-        while acc.len() >= 512 {
-            let frame: Vec<f32> = acc.drain(..512).collect();
-            let (voiced, rms, _prob, ended) = vad.process(&frame);
+        for frame in acc.chunks_exact(512) {
+            let (voiced, rms, _prob, ended) = vad.process(frame);
+            if voiced { last_voiced = Instant::now(); }
             let now_ms = session_clock.elapsed().as_millis() as u64;
-            let frame_seq = ring.push(now_ms, rms, voiced, frame.clone());
+            let frame_seq = ring.push_slice(now_ms, rms, voiced, frame);
 
             {
                 let mut st = ui.write();
@@ -531,6 +563,7 @@ fn run_continuous_listening(
                     stream_active = true;
                     utterance = crate::steerer::next_session();
                     utterance_onset_ms = Some(now_ms);
+                    speech_target = Some(buadive_core::steer::ForegroundTarget::capture());
                     utterance_pcm.clear();
                     sent_partial.clear();
                     speech_epoch = hub.cancel_epoch();
@@ -543,7 +576,7 @@ fn run_continuous_listening(
                     // interruption syllables ("no, Ahmed") are never clipped or double-fed!
                     let lead = ring.take_unconsumed_pcm(14);
                     if !lead.is_empty() {
-                        if utterance_pcm.len() < 48_000 {
+                        if need_speaker_audio && utterance_pcm.len() < 48_000 {
                             utterance_pcm.extend_from_slice(&lead);
                         }
                         let _ = stt.feed_voiced(&lead, true);
@@ -564,13 +597,13 @@ fn run_continuous_listening(
                 quiet_frames += 1;
             }
             ring.mark_consumed(frame_seq);
-            if voiced && utterance_pcm.len() < 48_000 {
-                utterance_pcm.extend_from_slice(&frame);
+            if need_speaker_audio && voiced && utterance_pcm.len() < 48_000 {
+                utterance_pcm.extend_from_slice(frame);
             }
 
             // Feed clean un-distorted 16kHz PCM directly to local STT (Moonshine's CMVN frontend
             // and Nemotron's log-mel frontend handle low-RMS mics cleanly without pumping AGC).
-            if let Ok(text) = stt.feed_voiced(&frame, voiced) {
+            if let Ok(text) = stt.feed_voiced(frame, voiced) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && trimmed != last_partial {
                     last_partial = trimmed.to_string();
@@ -646,7 +679,12 @@ fn run_continuous_listening(
                                         .with_revision(steerer.revision())
                                         .with_signal(signal)
                                         .with_raw_transcript(corrected_out.raw_transcript.clone());
+                                    ev.speech_target = speech_target;
                                     if let Some(onset) = utterance_onset_ms {
+                                        ev.speech_timing = Some(buadive_core::steer::SpeechTiming {
+                                            onset: session_clock + Duration::from_millis(onset),
+                                            last_voiced, recognized: Instant::now(),
+                                        });
                                         ev = ev.with_speech_onset_ms(onset);
                                     }
                                     hub.send(ev);
@@ -661,7 +699,7 @@ fn run_continuous_listening(
             // Wall-clock gaps between recognizer updates are not pauses. On a
             // loaded CPU, several voiced frames can share the same transcript.
             let vad_done = ended || quiet_frames >= silence_limit;
-            let max_len = speech_frames >= 900;
+            let max_len = speech_frames >= frame_limit;
             if vad_done || max_len {
                 let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
                 let chosen_raw = if final_text.trim().is_empty() {
@@ -707,14 +745,19 @@ fn run_continuous_listening(
                         full, word_count, ..
                     } = steerer.on_final(&chosen)
                     {
-                        let sig = classify_speech_signal(&full);
+                        let sig = classify_final_speech_signal(&full);
                         let mut ev = SteerEvent::voice_final(full, word_count)
                             .in_session(session)
                             .in_utterance(utterance)
                             .with_revision(steerer.revision() + 1)
                             .with_signal(sig)
                             .with_raw_transcript(corr.raw_transcript);
+                        ev.speech_target = speech_target;
                         if let Some(onset) = utterance_onset_ms {
+                            ev.speech_timing = Some(buadive_core::steer::SpeechTiming {
+                                onset: session_clock + Duration::from_millis(onset),
+                                last_voiced, recognized: Instant::now(),
+                            });
                             ev = ev.with_speech_onset_ms(onset);
                         }
                         hub.send(ev);
@@ -729,12 +772,14 @@ fn run_continuous_listening(
                 vad.reset_utterance();
                 utterance_pcm.clear();
                 utterance_onset_ms = None;
+                speech_target = None;
                 last_partial.clear();
                 stream_active = false;
                 speech_frames = 0;
                 quiet_frames = 0;
             }
         }
+        acc.drain(..acc.len() / 512 * 512);
     }
 
     drop(stream);
@@ -750,7 +795,7 @@ fn is_cancel_command(text: &str) -> bool {
         .to_ascii_lowercase();
     let clean = buadive_core::russian::command(&clean).unwrap_or(clean);
     let mut command = clean.as_str();
-    while let Some(rest) = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].iter().find_map(|p| command.strip_prefix(p)) {
+    while let Some(rest) = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just ", "actually "].iter().find_map(|p| command.strip_prefix(p)) {
         command = rest.trim_start();
     }
     let command = command.strip_suffix(" please").unwrap_or(command);
@@ -760,7 +805,7 @@ fn is_cancel_command(text: &str) -> bool {
 
 #[test]
 fn natural_stop_phrases_cancel_but_other_uses_of_stop_do_not() {
-    for text in ["Stop.", "Okay, stop.", "No, wait, stop it!", "Stop please", "stop drawing"] {
+    for text in ["Stop.", "Okay, stop.", "No, wait, stop it!", "Actually, stop!", "Stop please", "stop drawing"] {
         assert!(is_cancel_command(text), "{text}");
     }
     for text in ["Stop the music", "Don't stop", "Open the bus stop page", "Okay"] {
@@ -822,9 +867,8 @@ pub fn probe_microphone(duration_ms: u64) -> Result<String> {
         if let Ok(chunk) = pcm_rx.recv_timeout(Duration::from_millis(40)) {
             total_samples += chunk.len();
             acc.extend_from_slice(&chunk);
-            while acc.len() >= 512 {
-                let frame: Vec<f32> = acc.drain(..512).collect();
-                let (voiced, rms, prob, _) = vad.process(&frame);
+            for frame in acc.chunks_exact(512) {
+                let (voiced, rms, prob, _) = vad.process(frame);
                 peak_rms = peak_rms.max(rms);
                 min_rms = min_rms.min(rms);
                 peak_prob = peak_prob.max(prob);
@@ -833,6 +877,7 @@ pub fn probe_microphone(duration_ms: u64) -> Result<String> {
                 }
                 total_frames += 1;
             }
+            acc.drain(..acc.len() / 512 * 512);
         }
     }
     drop(stream);

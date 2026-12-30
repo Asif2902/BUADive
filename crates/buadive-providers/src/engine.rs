@@ -26,6 +26,9 @@ pub struct ProviderEngine {
     grok_sessions: Arc<Mutex<HashMap<Option<uuid::Uuid>, String>>>,
     cli_cancel: Arc<Notify>,
     readiness: ReadinessCache,
+    // Startup prewarming and the first spoken request can race to spawn the
+    // same client. Serialize creation only for the matching provider/account.
+    connection_locks: Arc<parking_lot::Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), Arc<Mutex<()>>>>>,
     conn_generations: Arc<parking_lot::Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), u64>>>,
     network: NetworkMonitor,
     /// Active first-time CLI cold-start entries keyed by unique guard ID so concurrent / out-of-order
@@ -46,6 +49,7 @@ impl Default for ProviderEngine {
             grok_sessions: Arc::new(Mutex::new(HashMap::new())),
             cli_cancel: Arc::new(Notify::new()),
             readiness: ReadinessCache::new(),
+            connection_locks: Default::default(),
             conn_generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             network: NetworkMonitor::new(),
             active_startups: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -81,6 +85,7 @@ impl ProviderEngine {
             grok_sessions: self.grok_sessions.clone(),
             cli_cancel: self.cli_cancel.clone(),
             readiness: self.readiness.clone(),
+            connection_locks: self.connection_locks.clone(),
             conn_generations: self.conn_generations.clone(),
             network: self.network.clone(),
             active_startups: self.active_startups.clone(),
@@ -302,6 +307,7 @@ impl ProviderEngine {
     }
 
     pub async fn disconnect(&self, kind: &ProviderKind) {
+        let _guard = self.connection_lock(kind).await;
         self.bump_connection_generation(kind);
         self.invalidate_readiness(kind);
         if kind.is_byok() {
@@ -629,7 +635,16 @@ impl ProviderEngine {
         self.cli_cancel.notify_waiters();
     }
 
+    async fn connection_lock(&self, kind: &ProviderKind) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.connection_locks.lock()
+            .entry((kind.clone(), self.account))
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
     async fn get_or_connect_codex(&self) -> Result<Arc<WarmCodexClient>> {
+        let _guard = self.connection_lock(&ProviderKind::Codex).await;
         {
             let guard = self.warm_codex.lock().await;
             if let Some(existing) = guard.get(&self.account) {
@@ -652,6 +667,7 @@ impl ProviderEngine {
     }
 
     async fn get_or_create_claude(&self) -> Result<Arc<WarmClaudeClient>> {
+        let _guard = self.connection_lock(&ProviderKind::Claude).await;
         {
             let guard = self.warm_claude.lock().await;
             if let Some(existing) = guard.get(&self.account) {
@@ -671,6 +687,7 @@ impl ProviderEngine {
     }
 
     async fn get_or_connect_acp(&self, kind: ProviderKind) -> Result<Arc<WarmAcpClient>> {
+        let _guard = self.connection_lock(&kind).await;
         {
             let guard = self.warm_acp.lock().await;
             if let Some(existing) = guard.get(&(kind.clone(), self.account)) {
@@ -707,6 +724,21 @@ fn is_acp_provider(kind: &ProviderKind) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn concurrent_warmups_share_a_lock_only_for_the_same_provider_and_account() {
+        use tokio::time::timeout;
+        let engine = ProviderEngine::new();
+        let kind = ProviderKind::Antigravity;
+        let first = engine.connection_lock(&kind).await;
+        let same = engine.for_account(None);
+        let other = engine.for_account(Some(uuid::Uuid::new_v4()));
+        assert!(timeout(Duration::from_millis(10), same.connection_lock(&kind)).await.is_err());
+        let _account = timeout(Duration::from_secs(1), other.connection_lock(&kind)).await.unwrap();
+        let _provider = timeout(Duration::from_secs(1), same.connection_lock(&ProviderKind::Codex)).await.unwrap();
+        drop(first);
+        let _retry = timeout(Duration::from_secs(1), same.connection_lock(&kind)).await.unwrap();
+    }
 
     #[test]
     fn exposes_cli_startup_labels_and_raii_notifications() {

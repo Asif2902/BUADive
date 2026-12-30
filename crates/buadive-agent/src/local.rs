@@ -10,8 +10,7 @@ use serde_json::{json, Value};
 pub struct LocalLaunch {
     pub tool: &'static str,
     pub args: Value,
-    /// True when the user's goal has more instructions after the launch (or is still streaming),
-    /// so the harness must continue into the LLM loop after launching instead of calling Done.
+    /// True when work remains after this action.
     pub has_trailing_clause: bool,
 }
 
@@ -84,6 +83,64 @@ fn command(goal: &str) -> String {
         }
     }
     rest.to_string()
+}
+
+/// Deliberately separate from the launch parser, which also accepts prefixes
+/// of compound requests. Never act on "close this app" until the sentence ends.
+pub(crate) fn foreground_action(input: &buadive_core::SteerEvent) -> Option<&'static str> {
+    match buadive_core::quick::finalized(input)? {
+        buadive_core::quick::QuickRequest::Window { verb, .. } => Some(verb),
+        _ => None,
+    }
+}
+
+fn hearing(input: &buadive_core::SteerEvent) -> &'static str {
+    if input.source == buadive_core::SteerSource::VoiceFinal {
+        "Your voice is coming through."
+    } else {
+        "I received that as text. Say something with the microphone on to check your voice."
+    }
+}
+
+pub(crate) fn quick_reply(input: &buadive_core::SteerEvent, snap: Option<&UiSnapshot>) -> Option<String> {
+    use buadive_core::quick::{finalized, QuickRequest};
+    match finalized(input) {
+        Some(QuickRequest::Greeting) => Some("Hey! I’m here. What would you like to do?".into()),
+        Some(QuickRequest::Presence) => Some("Yes, I’m here.".into()),
+        Some(QuickRequest::Check(checks)) => {
+            let mut parts = Vec::new();
+            if checks.screen {
+                parts.push(snap.and_then(|s| foreground_answer(input, s))
+                    .unwrap_or_else(|| "I couldn’t identify the active window.".to_owned()));
+            }
+            if checks.hearing { parts.push(hearing(input).to_owned()); }
+            Some(parts.join(" "))
+        }
+        Some(QuickRequest::ClarifyWindow) => Some("Which window? Focus it and say “close this window” or “minimize this window”.".into()),
+        Some(QuickRequest::LeaveWindowAlone) => Some("I’ll leave the window as it is.".into()),
+        Some(QuickRequest::Window { .. }) => None,
+        None => snap.and_then(|s| foreground_answer(input, s)),
+    }
+}
+
+/// Use only live foreground metadata. Questions about content or a specific
+/// control still need the normal planner. Don't include a private document title.
+pub(crate) fn foreground_answer(input: &buadive_core::SteerEvent, snap: &UiSnapshot) -> Option<String> {
+    let win = &snap.window;
+    if !input.is_final || !input.is_user_intent() || !win.is_foreground || win.hwnd == 0 || win.process_name.is_empty() {
+        return None;
+    }
+    let name = win.process_name.strip_suffix(".exe").unwrap_or(&win.process_name);
+    let label = if name.eq_ignore_ascii_case("buadive") { "BUA Dive" } else { name };
+    let goal = input.text.trim().to_ascii_lowercase();
+    let raw = goal.strip_prefix("hello, ").or_else(|| goal.strip_prefix("hello ")).unwrap_or(&goal);
+    let cmd = command(raw);
+    let matches_app = cmd.strip_prefix("see ").is_some_and(|target|
+        label.eq_ignore_ascii_case(target) || name.eq_ignore_ascii_case(target) || win.title.eq_ignore_ascii_case(target));
+    if matches!(buadive_core::quick::finalized(input), Some(buadive_core::quick::QuickRequest::Check(c)) if c.screen) || matches_app {
+        return Some(format!("I can see the active window ({label})."));
+    }
+    None
 }
 
 #[allow(dead_code)]
@@ -542,12 +599,8 @@ fn instant_nav_hotkey(cmd: &str) -> Option<(&'static str, Value)> {
         "previous song" | "previous track" | "last song" => {
             Some(("hotkey", json!({"keys": "media_prev"})))
         }
-        "minimize" | "minimize window" | "minimize this" | "minimize this window" => {
-            Some(("window_control", json!({"action": "minimize", "title": ""})))
-        }
-        "maximize" | "maximize window" | "maximize this" | "maximize this window" => {
-            Some(("window_control", json!({"action": "maximize", "title": ""})))
-        }
+        // Window commands must resolve the window captured at speech onset.
+        // Never ask generic title search to interpret an empty string.
         _ => None,
     }
 }
@@ -742,10 +795,16 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
         return Some(special);
     }
     if let Some((tool, args)) = launch_with_catalog_state(&input.text, input.is_final, apps) {
+        // Capture suppresses a matching final. There is nothing for a planner
+        // to do after an exact launch unless more words actually arrive.
+        // Tracked voice events can continue across runs via their utterance ID.
+        let tracked_launch = input.source == buadive_core::SteerSource::VoicePartial
+            && input.session.is_some() && input.utterance.is_some()
+            && matches!(tool, "open_app" | "open_url" | "open_path");
         return Some(LocalLaunch {
             tool,
             args,
-            has_trailing_clause: !input.is_final,
+            has_trailing_clause: !input.is_final && !tracked_launch,
         });
     }
     if let Some(yt) = youtube_search_launch(&input.text, input.is_final) {
@@ -976,6 +1035,59 @@ pub fn playback(goal: &str, snap: &UiSnapshot) -> Option<(&'static str, Value)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_window_requires_an_exact_complete_request() {
+        use buadive_core::SteerEvent;
+        for (phrase, verb) in [
+            ("Would you, can you close this application?", "close"),
+            ("Close this window, please.", "close"),
+            ("Please minimise the current window.", "minimize"),
+            ("Maximize this app!", "maximize"),
+            ("Restore the active window", "restore"),
+        ] {
+            let count = phrase.split_whitespace().count();
+            assert_eq!(foreground_action(&SteerEvent::voice_final(phrase, count)), Some(verb));
+            assert_eq!(foreground_action(&SteerEvent::voice_partial(phrase, phrase, count)), None);
+        }
+        for phrase in ["Close this", "Never close this window", "Don't close this application",
+                       "Close this window and open another", "Close this app, but first save it",
+                       "If I close this app", "Close this tab", "Close all windows", "Close the app called Notes"] {
+            let input = SteerEvent::voice_final(phrase, phrase.split_whitespace().count());
+            assert_eq!(foreground_action(&input), None, "{phrase}");
+        }
+        let corrected = SteerEvent::voice_final("close this window", 3)
+            .with_raw_transcript("don't close this window".to_owned());
+        assert!(foreground_action(&corrected).is_none());
+    }
+
+    #[test]
+    fn local_visibility_answers_require_focused_evidence() {
+        let mut snap = UiSnapshot::default();
+        snap.window.hwnd = 42;
+        snap.window.process_name = "notepad.exe".into();
+        snap.window.title = "Shopping List - Notepad".into();
+        snap.window.is_foreground = true;
+        let ask = |text: &str| buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count());
+        for phrase in ["Hello, can you see Notepad?", "Which app am I using?", "Can you see my screen?"] {
+            let answer = foreground_answer(&ask(phrase), &snap).unwrap();
+            assert!(answer.contains("notepad") && !answer.contains("Shopping"));
+        }
+        for phrase in ["Can you see Chrome?", "Can you see my screen and explain it?", "Read my screen"] {
+            assert!(foreground_answer(&ask(phrase), &snap).is_none());
+        }
+        snap.window.is_foreground = false;
+        assert!(foreground_answer(&ask("Can you see my screen?"), &snap).is_none());
+        snap.window.is_foreground = true;
+        snap.window.title = "BUA Dive".into();
+        snap.window.process_name = "buadive.exe".into();
+        let answer = quick_reply(&ask("Can you see my screen and can you hear me?"), Some(&snap)).unwrap();
+        assert!(answer.contains("BUA Dive") && answer.contains("voice is coming through"));
+        let typed = buadive_core::SteerEvent::text_final("Can you hear me?", 4);
+        let reply = quick_reply(&typed, None).unwrap();
+        assert!(reply.contains("as text") && !reply.contains("voice is coming through"));
+    }
+
     #[test]
     fn location_questions_highlight_one_visible_match_without_opening_it() {
         let make = |name: &str, top| serde_json::from_value::<buadive_uia::UiNode>(json!({
@@ -1001,6 +1113,18 @@ mod tests {
         for goal in ["Where is payment written", "Where is pay", "Open Report.pdf",
             "Where is missing.pdf", "Show me where report.pdf is and open it"] {
             assert!(point_out(goal, &snap).is_none(), "{goal}");
+        }
+    }
+
+    #[test]
+    fn exact_spoken_launch_needs_no_planning_until_another_clause_arrives() {
+        let part = |s: &str| buadive_core::SteerEvent::voice_partial(s, s, s.split_whitespace().count())
+            .in_session(8).in_utterance(2);
+        for text in ["Open Calculator", "Please open YouTube", "Can you open Notepad"] {
+            assert!(!early_launch(&part(text), None).unwrap().has_trailing_clause);
+        }
+        for text in ["Open Calculator and", "Open YouTube then search for dogs", "Open Notepad, type hello"] {
+            assert!(early_launch(&part(text), None).unwrap().has_trailing_clause);
         }
     }
 

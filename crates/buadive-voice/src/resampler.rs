@@ -1,5 +1,42 @@
 use std::f64::consts::PI;
 
+const OUTPUT_RATE: u32 = 16_000;
+const HALF_TAPS: usize = 8;
+const TAPS: usize = HALF_TAPS * 2 + 1;
+
+struct SincKernel {
+    weights: [f64; TAPS],
+    norm: f64,
+}
+
+impl SincKernel {
+    fn new(cutoff: f64, fraction: f64) -> Self {
+        let mut norm = 0.;
+        let weights = std::array::from_fn(|i| {
+            let x = (i as f64 - HALF_TAPS as f64) - fraction;
+            let arg = PI * cutoff * x;
+            let sinc = if x.abs() < 1e-9 { 1. } else { arg.sin() / arg };
+            let window = 0.5 * (1. + (PI * x / (HALF_TAPS + 1) as f64).cos());
+            let weight = sinc * window;
+            norm += weight;
+            weight
+        });
+        Self { weights, norm }
+    }
+
+    fn sample(&self, input: &[f32]) -> f32 {
+        let mut acc = 0.;
+        for (&value, &weight) in input[..TAPS].iter().zip(&self.weights) {
+            acc += f64::from(value) * weight;
+        }
+        if self.norm.abs() > 1e-9 {
+            (acc / self.norm) as f32
+        } else {
+            0.
+        }
+    }
+}
+
 /// Stateful, anti-aliased windowed-sinc resampler that converts arbitrary-rate interleaved
 /// microphone callbacks (e.g. 48 kHz / 44.1 kHz stereo WASAPI) into clean 16 kHz mono f32 PCM
 /// with continuous phase across callback boundaries (zero clicks, zero aliasing).
@@ -10,7 +47,7 @@ pub struct Resampler16k {
     phase: f64,
     /// Rolling mono input history to support the windowed-sinc kernel across chunks
     buf: Vec<f32>,
-    half_taps: usize,
+    kernels: Vec<SincKernel>,
     cutoff_ratio: f64,
     /// Sticky mono-in-stereo channel lock (determined once after 200ms of audio, never flipping per callback!)
     locked_channel: Option<Option<usize>>,
@@ -26,21 +63,33 @@ impl Resampler16k {
     pub fn new(src_rate: u32, channels: usize) -> Self {
         let src_rate = src_rate.max(8000);
         let channels = channels.max(1);
-        let step = src_rate as f64 / 16000.0;
+        let step = f64::from(src_rate) / f64::from(OUTPUT_RATE);
         // Cutoff at 0.90 of the Nyquist limit of the lower rate to eliminate aliasing cleanly
-        let cutoff_ratio = if src_rate > 16000 {
-            0.90 / step
+        let cutoff_ratio = if src_rate > 16000 { 0.90 / step } else { 0.95 };
+        // The filter repeats after 16000 / gcd(rate, 16000) output samples.
+        // One phase covers 48 kHz, 160 cover 44.1 kHz. Bound memory for unusual
+        // devices by evaluating their exact phases directly instead of rounding.
+        let (mut a, mut b) = (src_rate, OUTPUT_RATE);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let phases = OUTPUT_RATE / a;
+        let kernels = if src_rate != OUTPUT_RATE && phases <= 320 {
+            // Keep the right endpoint too. A phase just below 1.0 still uses
+            // the previous 17-sample window, not phase zero of the next one.
+            (0..=phases)
+                .map(|p| SincKernel::new(cutoff_ratio, f64::from(p) / f64::from(phases)))
+                .collect()
         } else {
-            0.95
+            Vec::new()
         };
-        let half_taps = 8usize; // 17-tap Hann-windowed sinc kernel
         Self {
             src_rate,
             channels,
             step,
-            phase: half_taps as f64,
-            buf: vec![0.0f32; half_taps * 2],
-            half_taps,
+            phase: HALF_TAPS as f64,
+            buf: vec![0.0f32; HALF_TAPS * 2],
+            kernels,
             cutoff_ratio,
             locked_channel: if channels == 1 { Some(Some(0)) } else { None },
             calib_frames: 0,
@@ -71,7 +120,11 @@ impl Resampler16k {
             return interleaved
                 .iter()
                 .map(|&s| {
-                    let clean = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                    let clean = if s.is_finite() {
+                        s.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     self.highpass_16k(clean)
                 })
                 .collect();
@@ -81,7 +134,11 @@ impl Resampler16k {
         self.buf.reserve(frames);
         if self.channels == 1 {
             for &s in interleaved {
-                self.buf.push(if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 });
+                self.buf.push(if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
             }
         } else {
             if self.locked_channel.is_none() {
@@ -120,56 +177,44 @@ impl Resampler16k {
                         sum / self.channels as f32
                     }
                 };
-                self.buf.push(if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 });
+                self.buf.push(if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
             }
         }
 
         if self.src_rate == 16000 {
-            let start = self.half_taps * 2;
-            let raw = self.buf[start..].to_vec();
+            let start = HALF_TAPS * 2;
+            let mut raw = Vec::with_capacity(frames);
+            for i in start..self.buf.len() {
+                raw.push(self.highpass_16k(self.buf[i]));
+            }
             self.buf.truncate(start);
-            return raw.into_iter().map(|s| self.highpass_16k(s)).collect();
+            return raw;
         }
 
-        let mut out = Vec::with_capacity(((frames as f64) / self.step).ceil() as usize + 2);
-        let limit = (self.buf.len().saturating_sub(self.half_taps + 1)) as f64;
-        let h = self.half_taps as isize;
-        let fc = self.cutoff_ratio;
-        let win_denom = (self.half_taps as f64) + 1.0;
+        let mut out = Vec::with_capacity((frames as f64 / self.step).ceil() as usize + 2);
+        let limit = self.buf.len().saturating_sub(HALF_TAPS + 1) as f64;
+        let phases = self.kernels.len().saturating_sub(1);
 
         while self.phase < limit {
-            let center = self.phase.floor() as isize;
-            let frac = self.phase - center as f64;
-            let mut acc = 0.0f64;
-            let mut norm = 0.0f64;
-
-            for k in -h..=h {
-                let idx = (center + k) as usize;
-                let x = (k as f64) - frac;
-                let sinc = if x.abs() < 1e-9 {
-                    1.0
-                } else {
-                    let arg = PI * fc * x;
-                    arg.sin() / arg
-                };
-                // Hann window over [-half_taps-1, +half_taps+1]
-                let w = 0.5 * (1.0 + (PI * x / win_denom).cos());
-                let coeff = sinc * w;
-                acc += (self.buf[idx] as f64) * coeff;
-                norm += coeff;
-            }
-
-            let sample = if norm.abs() > 1e-9 {
-                (acc / norm) as f32
+            let center = self.phase as usize;
+            let input = &self.buf[center - HALF_TAPS..];
+            let fraction = self.phase - center as f64;
+            let sample = if phases == 0 {
+                SincKernel::new(self.cutoff_ratio, fraction).sample(input)
             } else {
-                0.0
+                let index = (fraction * phases as f64).round() as usize;
+                self.kernels[index].sample(input)
             };
             out.push(self.highpass_16k(sample.clamp(-1.0, 1.0)));
             self.phase += self.step;
         }
 
         // Keep only the required lookback tail in `self.buf` and shift `self.phase` accordingly
-        let consume = (self.phase.floor() as usize).saturating_sub(self.half_taps);
+        let consume = self.phase as usize - HALF_TAPS;
         if consume > 0 && consume < self.buf.len() {
             self.buf.drain(0..consume);
             self.phase -= consume as f64;
@@ -182,6 +227,46 @@ impl Resampler16k {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_filters_match_direct_evaluation_at_callback_boundaries() {
+        for rate in [
+            8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 192000, 47999,
+        ] {
+            let mut cached = Resampler16k::new(rate, 1);
+            let mut direct = Resampler16k::new(rate, 1);
+            direct.kernels.clear();
+            if matches!(rate, 44100 | 48000) {
+                assert!(!cached.kernels.is_empty());
+            }
+            let samples: Vec<_> = (0..6400).map(|i| ((i as f32 * 0.35).sin()) * 0.8).collect();
+            for chunk in samples.chunks(137) {
+                let actual = cached.push_interleaved(chunk);
+                let expected = direct.push_interleaved(chunk);
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(&expected) {
+                    assert!((a - b).abs() < 1e-6, "rate {rate}, {a} vs {b}");
+                    if rate % 8000 == 0 {
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multichannel_passthrough_keeps_dc_filter_and_channel_lock() {
+        let mut stereo = Resampler16k::new(16000, 2);
+        let mut mono = Resampler16k::new(16000, 1);
+        let samples: Vec<_> = (0..4800).map(|i| (i as f32 * 0.05).sin()).collect();
+        for chunk in samples.chunks(320) {
+            let interleaved: Vec<_> = chunk.iter().flat_map(|&x| [x, x]).collect();
+            assert_eq!(
+                stereo.push_interleaved(&interleaved),
+                mono.push_interleaved(chunk)
+            );
+        }
+    }
 
     #[test]
     fn resamples_48k_sine_to_16k_cleanly_across_chunk_boundaries() {
@@ -199,8 +284,15 @@ mod tests {
             out.extend(r.push_interleaved(&chunk));
         }
         // Expect ~16000 output samples and clean non-clipped amplitude ~0.5
-        assert!((out.len() as i32 - 16000).abs() < 40, "got {} samples", out.len());
-        let peak = out[200..15000].iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(
+            (out.len() as i32 - 16000).abs() < 40,
+            "got {} samples",
+            out.len()
+        );
+        let peak = out[200..15000]
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
         assert!(peak > 0.45 && peak < 0.55, "unexpected peak {}", peak);
     }
 }

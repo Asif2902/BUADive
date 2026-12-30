@@ -34,7 +34,7 @@ windows.workspace = true
 reqwest.workspace = true
 semver = "1"
 sha2 = "0.10"
-zip = { version = "6", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }

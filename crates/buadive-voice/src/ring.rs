@@ -49,6 +49,19 @@ impl AudioRingBuffer {
         seq
     }
 
+    /// The capture worker still needs the current frame for transcription.
+    /// Reuse the oldest buffer instead of allocating a fresh copy each 32 ms.
+    pub(crate) fn push_slice(&mut self, timestamp_ms: u64, rms: f32, voiced: bool, frame: &[f32]) -> u64 {
+        let mut samples = if self.frames.len() == self.capacity {
+            self.frames.pop_front().unwrap().samples
+        } else {
+            Vec::new()
+        };
+        samples.clear();
+        samples.extend_from_slice(frame);
+        self.push(timestamp_ms, rms, voiced, samples)
+    }
+
     pub fn mark_consumed(&mut self, seq: u64) {
         if seq > self.last_consumed_seq {
             self.last_consumed_seq = seq;
@@ -70,27 +83,25 @@ impl AudioRingBuffer {
     /// Returns only unconsumed frames (`seq > last_consumed_seq`), capped to the newest `max_frames`,
     /// and marks them consumed so a subsequent replay can never double-feed the same audio.
     pub fn take_unconsumed_for_replay(&mut self, max_frames: usize) -> Vec<TimestampedFrame> {
-        let floor = self.last_consumed_seq;
-        let matching: Vec<TimestampedFrame> = self
-            .frames
-            .iter()
-            .filter(|f| f.seq > floor)
-            .cloned()
-            .collect();
-        let start = matching.len().saturating_sub(max_frames.max(1));
-        let slice = matching[start..].to_vec();
-        if let Some(last) = slice.last() {
-            self.last_consumed_seq = self.last_consumed_seq.max(last.seq);
+        let start = self.claim_replay(max_frames);
+        self.frames.range(start..).cloned().collect()
+    }
+
+    fn claim_replay(&mut self, max_frames: usize) -> usize {
+        // Frame sequence numbers increase monotonically, including after rollover.
+        let first = self.frames.partition_point(|f| f.seq <= self.last_consumed_seq);
+        if let Some(last) = self.frames.back() {
+            self.mark_consumed(last.seq);
         }
-        slice
+        first.max(self.frames.len().saturating_sub(max_frames.max(1)))
     }
 
     /// Flattens unconsumed replay frames into a contiguous 16 kHz PCM vector ready for STT feeding.
     pub fn take_unconsumed_pcm(&mut self, max_frames: usize) -> Vec<f32> {
-        let frames = self.take_unconsumed_for_replay(max_frames);
-        let total: usize = frames.iter().map(|f| f.samples.len()).sum();
+        let start = self.claim_replay(max_frames);
+        let total: usize = self.frames.range(start..).map(|f| f.samples.len()).sum();
         let mut pcm = Vec::with_capacity(total);
-        for f in frames {
+        for f in self.frames.range(start..) {
             pcm.extend_from_slice(&f.samples);
         }
         pcm
@@ -118,6 +129,21 @@ impl AudioRingBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuses_wrapped_frames_and_replays_the_newest_samples_once() {
+        let mut ring = AudioRingBuffer::new(4);
+        for i in 1..=9 {
+            ring.push_slice(i * 32, 0.01, true, &[i as f32; 2]);
+        }
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring.take_unconsumed_pcm(2), [8., 8., 9., 9.]);
+        assert!(ring.take_unconsumed_for_replay(4).is_empty());
+        ring.push_slice(320, 0.01, false, &[10.]);
+        assert_eq!(ring.take_unconsumed_pcm(4), [10.]);
+        assert_eq!(ring.last_consumed_seq(), 10);
+        assert!(ring.take_unconsumed_pcm(1).is_empty());
+    }
 
     #[test]
     fn replays_only_unconsumed_frames_across_interruption_boundary() {

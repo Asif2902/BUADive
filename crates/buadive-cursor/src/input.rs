@@ -1642,7 +1642,7 @@ pub fn manage_window_hwnd(hwnd_raw: isize, action: WindowAction) -> Result<()> {
                 let _ = SetForegroundWindow(hwnd);
             }
             WindowAction::Close => {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0))?;
             }
             WindowAction::Focus => {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);

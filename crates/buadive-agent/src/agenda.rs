@@ -247,6 +247,14 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if text == clean(&active.text) || raw == clean(&active.text) {
         return None;
     }
+    // Greetings and checks have no unfinished work. A foreground command
+    // also expires on interruption. In particular, never pop an old "close"
+    // after finishing "don't close it".
+    if buadive_core::quick::recognize(&active.text).is_some()
+        || buadive_core::quick::speech_fragment(&active.text)
+    {
+        return Some(Change::Replace(ev.clone()));
+    }
     if text.ends_with(" instead")
         || text.starts_with("instead ")
         || [
@@ -334,6 +342,24 @@ mod tests {
         SteerEvent::voice_final(s, s.split_whitespace().count())
             .in_session(8)
             .in_utterance(id)
+    }
+
+    #[test]
+    fn never_resume_a_window_command_after_a_retraction() {
+        let close = voice(1, "Close this window");
+        for text in ["Don't close it", "Actually, minimize this window", "No, don't close this window"] {
+            assert!(matches!(route(&close, &voice(2, text)), Some(Change::Replace(_))), "{text}");
+        }
+    }
+
+    #[test]
+    fn transient_speech_is_never_put_on_the_resume_stack() {
+        let next = voice(2, "Can you minimize the application?");
+        for previous in ["Hello what's up", "Can use", "Can you meet", "Are you here?", "Can you hear me?"] {
+            assert!(matches!(route(&voice(1, previous), &next), Some(Change::Replace(_))), "{previous}");
+        }
+        assert!(matches!(route(&voice(1, "Draw a rectangle"), &next), Some(Change::Interrupt(_))));
+        assert!(matches!(route(&voice(1, "hello"), &voice(2, "stop")), Some(Change::Stop)));
     }
 
     #[test]

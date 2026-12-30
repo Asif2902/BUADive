@@ -8,6 +8,8 @@ use crate::prompt::SYSTEM_PROMPT;
 use crate::task_record::{SendAuthVerdict, TaskRecord};
 use crate::verify::VerificationTracker;
 use anyhow::Result;
+use buadive_core::quick::{self, QuickRequest};
+use buadive_core::steer::ForegroundTarget;
 use buadive_core::{
     diagnose_provider_error, diagnose_slow_turn, AppConfig, FailureDiagnosis, RunTrace,
     SteerEvent, SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore,
@@ -119,6 +121,7 @@ pub struct AgentRunOutcome {
     pub success: bool,
     pub summary: String,
     pub steps_taken: usize,
+    completed_early_launch: bool,
     pending_tasks: Vec<Paused>,
     cancel_epoch: u64,
     pub task_record: Option<TaskRecord>,
@@ -178,8 +181,21 @@ impl AgentHarness {
         self
     }
 
-    /// Concurrently prepares foreground UIA snapshot, network health, and coalesced provider
-    /// readiness on mic activation or filler speech ("Uh, can you...") with zero planning turns.
+    /// Mic activation and unfinished speech must not start a model turn. A
+    /// speculative prompt can consume the active conversation or race the
+    /// first real command on CLIs which have a single in-flight turn.
+    pub async fn prepare_for_listening(&self, cfg: &AppConfig) {
+        if cfg.provider.is_byok() || cfg.model.trim().is_empty() || self.is_running() {
+            return;
+        }
+        let providers = self.providers.for_account(cfg.account_id(&cfg.provider));
+        if !providers.is_cli_warm(&cfg.provider).await {
+            let _ = providers.warm_up(cfg.provider.clone()).await;
+        }
+    }
+
+    /// Explicit desktop preflight for callers that already need a verified
+    /// provider. Do not use this for an idle microphone or filler words.
     pub async fn prepare_for_activation(&self, cfg: &AppConfig) {
         let account = cfg.account_id(&cfg.provider);
         let providers = self.providers.for_account(account);
@@ -230,6 +246,10 @@ impl AgentHarness {
 
     pub fn status(&self) -> LiveStatus {
         self.live_status.read().clone()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.live_status.read().running
     }
 
     pub fn set_status_text(&self, text: impl Into<String>) {
@@ -334,6 +354,9 @@ impl AgentHarness {
         }
 
         let continuation = resume.filter(|prev| prev.run_id == run_id && input.extends(&prev.latest_input));
+        // A later clause of the same utterance should see the launched app and
+        // continue from it, never launch the same app or tab a second time.
+        let prior_launch = continuation.filter(|prev| prev.success && prev.completed_early_launch);
         let event = if continuation.is_some() {
             TraceEvent::new(offset, TraceEventKind::WordSteer,
                 format!("Live continuation ({} words)", input.word_count), format!("Full: \"{}\"", input.text))
@@ -345,7 +368,15 @@ impl AgentHarness {
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
         // Race against `hub.cancelled()` so pressing Stop during a heavy browser UIA scan aborts in <1ms!
+        let initial_target = ForegroundTarget::capture();
+        let quick_enabled = !cfg.controller_observation_mode && pinned_hwnd.is_none() && self.lens.current().is_none();
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
+            None if prior_launch.is_some() => tokio::select! {
+                biased;
+                _ = self.hub.cancelled() => None,
+                snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+            },
+            None if quick_enabled && quick::finalized(&input).is_some() => quick_snapshot(&input),
             None if crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => {
                 self.preparer.fresh_snapshot(Duration::from_millis(350))
             }
@@ -404,10 +435,9 @@ impl AgentHarness {
         if let Some(onset) = input.speech_onset_ms {
             self.traces.update_metrics(&run_id, |m| {
                 m.speech_onset_ms = Some(onset);
-                if input.is_final {
-                    m.final_transcript_ms = Some(started.elapsed().as_millis() as u64);
-                } else {
-                    m.first_intent_ms = Some(started.elapsed().as_millis() as u64);
+                if let Some(t) = input.speech_timing {
+                    m.first_intent_ms = Some(t.recognized.saturating_duration_since(t.onset).as_millis() as u64);
+                    if input.is_final { m.final_transcript_ms = m.first_intent_ms; }
                 }
             });
         }
@@ -447,7 +477,11 @@ impl AgentHarness {
             }
         }
 
-        if let Some(ref snap) = last_snap {
+        // A metadata-only answer doesn't need to persist the private window
+        // title or add an empty UI tree to the conversation.
+        if let Some(snap) = last_snap.as_ref().filter(|s|
+            !s.nodes.is_empty() || !quick_enabled || quick::finalized(&input).is_none())
+        {
             self.record_snapshot_visit(snap);
             self.traces.push_event(
                 &run_id,
@@ -464,7 +498,8 @@ impl AgentHarness {
         let mut parse_failures = 0;
         let mut provider_blocked = false;
         let mut reminded_renderer = false;
-        let mut last_action_report = String::new();
+        let mut last_action_report = prior_launch.map(|p| p.summary.clone()).unwrap_or_default();
+        let mut completed_early_launch = false;
         let mut last_tool_sig = String::new();
         let mut repeat_count = 0usize;
         let mut recovery_note = String::new();
@@ -580,7 +615,7 @@ impl AgentHarness {
         let mut bot_game: Option<crate::bot::Game> = None;
         let mut progress = Progress::default();
         'planning: loop {
-            if cfg.model.trim().is_empty() {
+            if cfg.model.trim().is_empty() && !(quick_enabled && quick::finalized(&input).is_some()) {
                 final_summary = "No model selected. Choose a model in Settings.".into();
                 self.traces.push_event(&run_id, TraceEvent::new(offset,TraceEventKind::Error,"Model required",&final_summary));
                 break;
@@ -728,6 +763,7 @@ impl AgentHarness {
                         _ = self.hub.cancelled() => None,
                         snap = self.executor.uia.snapshot_window(hwnd, 90) => snap.ok(),
                     },
+                    None if quick_enabled && last_action_report.is_empty() && quick::finalized(&input).is_some() => quick_snapshot(&input),
                     None if last_action_report.is_empty() && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => None,
                     None => tokio::select! {
                         biased;
@@ -757,7 +793,8 @@ impl AgentHarness {
             // budget (turn 7 of 10). Runs concurrently on an isolated sidecar session so turns 8-10
             // execute with ZERO interruption, and Turn 10 swaps in the compressed memory + verbatim
             // delta turns with 0ms stall!
-            if provider_turns_in_session >= PRECOMPACT_TRIGGER_TURN
+            if !(quick_enabled && quick::finalized(&input).is_some())
+                && provider_turns_in_session >= PRECOMPACT_TRIGGER_TURN
                 && provider_turns_in_session < MAX_ACP_TURNS_BEFORE_ROLLOVER
                 && !precompact_launched
                 && used_provider
@@ -851,6 +888,9 @@ impl AgentHarness {
             let mut steer_notes = Vec::new();
             let mut dom_steers = Vec::new();
             while let Ok(ev) = steer_rx.try_recv() {
+                if ev.signal == buadive_core::SteerSignal::PrepareSession {
+                    continue;
+                }
                 if ev.source == SteerSource::DomChange {
                     dom_steers.push(ev);
                 } else {
@@ -885,6 +925,53 @@ impl AgentHarness {
             }
 
             if last_action_report.is_empty() && pinned_hwnd.is_none() {
+                if quick_enabled && active_lens_prompt.is_none() {
+                    let target = input.speech_target.unwrap_or(initial_target);
+                    let current = ForegroundTarget::capture();
+                    let quick = quick::finalized(&input);
+                    let own_window = matches!(quick, Some(QuickRequest::Window { companion_only, .. })
+                        if companion_only || target.pid == std::process::id());
+                    let local = if own_window {
+                        // Only direct user input can operate our own title bar. This is
+                        // separate from provider-backed commands against other apps.
+                        let at = started.elapsed().as_millis() as u64;
+                        let action = crate::executor::control_companion(&input, target,
+                            last_snap.as_ref().map(|s| &s.window), &self.hub, cancel_epoch);
+                        if action.is_ok() {
+                            let end = started.elapsed().as_millis() as u64;
+                            self.traces.update_metrics(&run_id, |m| {
+                                m.first_dispatch_ms.get_or_insert(at);
+                                m.first_effect_ms.get_or_insert(end);
+                            });
+                            local_actions_count += 1;
+                            exec_total_ms += end.saturating_sub(at);
+                            self.preparer.invalidate_snapshot();
+                        }
+                        Some(action)
+                    } else {
+                        let live = last_snap.as_ref().filter(|s| s.window.hwnd == current.hwnd);
+                        crate::local::quick_reply(&input, live).map(Ok)
+                    };
+                    if let Some(result) = local {
+                        final_success = result.is_ok();
+                        verification_state = match (&result, quick) {
+                            (Err(_), _) => VerificationState::Blocked,
+                            (_, Some(QuickRequest::Window { verb: "close", .. })) => VerificationState::Executed,
+                            (_, Some(QuickRequest::ClarifyWindow)) => VerificationState::Uncertain,
+                            _ => VerificationState::Verified,
+                        };
+                        final_summary = result.unwrap_or_else(|e| e.to_string());
+                        let kind = if final_success { TraceEventKind::RunCompleted } else { TraceEventKind::Error };
+                        self.traces.push_event(&run_id, TraceEvent::new(step, kind,
+                            if own_window { "Companion window" } else { "Local reply" }, &final_summary)
+                            .with_duration(started.elapsed().as_millis() as u64));
+                        if !pending.is_empty() && final_success {
+                            transition = Some(Change::Finished);
+                            continue;
+                        }
+                        break;
+                    }
+                }
                 // GS1-inspired deterministic controller: handles status queries ("What's left?"),
                 // filler prep, missing-composer targeted UIA escalation, consequential auth checks,
                 // and fast local actions before touching the cloud planner!
@@ -967,10 +1054,19 @@ impl AgentHarness {
                     _ => {}
                 }
 
-                let prefix = pending_launch.filter(|(first, _)| input.extends(first));
+                let foreground = if cfg.controller_observation_mode || active_lens_prompt.is_some() {
+                    None
+                } else {
+                    crate::local::foreground_action(&input)
+                };
+                let prefix = pending_launch.filter(|(first, _)| foreground.is_none() && input.extends(first));
                 let has_more = prefix.is_some();
-                let direct = prefix
-                    .map(|(_, action)| action)
+                let direct = foreground.map(|verb| crate::local::LocalLaunch {
+                        tool: "window_control",
+                        args: serde_json::json!({"action": verb, "title": ""}),
+                        has_trailing_clause: false,
+                    })
+                    .or_else(|| prefix.map(|(_, action)| action))
                     .or_else(|| {
                         if !cfg.controller_observation_mode {
                             match &ctrl_decision {
@@ -1038,6 +1134,18 @@ impl AgentHarness {
                             final_summary = "Cancelled by user.".into();
                             break;
                         }
+                        // A window command is only valid while it is the
+                        // current request. Let a correction interrupt even a
+                        // completely silent provider before any dispatch.
+                        Some(ev) = next_user_intent(steer_rx), if foreground.is_some() => {
+                            transition = Some(agenda::route(&input, &ev).unwrap_or(Change::Replace(ev)));
+                            let _ = tokio::time::timeout(Duration::from_millis(800),
+                                providers.cancel_inflight(&cfg.provider)).await;
+                            used_provider = false;
+                            needs_session = true;
+                            provider_turns_in_session = 0;
+                            continue 'planning;
+                        }
                         res = providers.ensure_ready(
                             &cfg.provider,
                             cfg.api(),
@@ -1073,7 +1181,14 @@ impl AgentHarness {
                                 )
                                 .with_duration(check_ms),
                             );
-                            needs_session = true;
+                            // A live check may have replaced the provider's chat
+                            // with a READY conversation. Carry the real history
+                            // forward even when this command finishes locally.
+                            if !cached {
+                                used_provider = false;
+                                provider_turns_in_session = 0;
+                                needs_session = true;
+                            }
                             model_ready = true;
                             self.live_status.write().thinking_text.clear();
                             if direct.is_some() {
@@ -1094,8 +1209,12 @@ impl AgentHarness {
                                         .await;
                                 });
                             }
-                            if !cached && (last_snap.is_some() || !steer_rx.is_empty()) {
-                                if last_snap.is_some() {
+                            // A coalesced check may also have waited for another caller.
+                            // Always drain corrections before acting. Keep the original
+                            // target of "this window" across the entire wait.
+                            let refresh = foreground.is_none() && last_snap.is_some() && (!cached || ms > 0);
+                            if refresh || !steer_rx.is_empty() {
+                                if refresh {
                                     last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
                                     exec_gate.note_dom_refreshed();
                                 }
@@ -1104,7 +1223,7 @@ impl AgentHarness {
                             }
                         }
                         Err(raw_err) => {
-                            let net = if cfg.network_health_monitoring {
+                            let net = if cfg.network_health_monitoring && !buadive_core::network::missing_provider_cli(&raw_err) {
                                 providers.network_monitor().probe(true).await
                             } else {
                                 providers.network_monitor().snapshot()
@@ -1139,7 +1258,7 @@ impl AgentHarness {
                                 TraceEvent::new(
                                     step,
                                     TraceEventKind::Error,
-                                    "Model unavailable",
+                                    "Model check failed",
                                     &final_summary,
                                 )
                                 .with_duration(check.elapsed().as_millis() as u64),
@@ -1201,14 +1320,15 @@ impl AgentHarness {
                     // so interrupting even a 1.2s browser/app launch responds in <5ms!
                     let mut local_steered_in_flight = false;
                     let local_res = {
-                        let local_exec_fut = self.executor.execute_observed(
-                            tool,
-                            &args,
-                            last_snap.as_ref(),
-                            &cfg,
-                            has_trailing,
-                            Some(self.hub.clone()),
-                        );
+                        let target = input.speech_target.unwrap_or(initial_target);
+                        let local_exec_fut = async {
+                            if let Some(verb) = foreground {
+                                self.executor.execute_foreground(verb, target, last_snap.as_ref(), &cfg, &self.hub)
+                            } else {
+                                self.executor.execute_observed(tool, &args, last_snap.as_ref(), &cfg,
+                                    has_trailing, Some(self.hub.clone())).await
+                            }
+                        };
                         tokio::pin!(local_exec_fut);
                         loop {
                             tokio::select! {
@@ -1301,12 +1421,18 @@ impl AgentHarness {
                                 continue;
                             }
                             final_success = true;
-                            verification_state = VerificationState::Verified;
+                            verification_state = if foreground.is_some() {
+                                VerificationState::Executed
+                            } else {
+                                VerificationState::Verified
+                            };
                             final_summary = std::mem::take(&mut last_action_report);
                             if !pending.is_empty() {
                                 transition = Some(Change::Finished);
                                 continue;
                             }
+                            completed_early_launch = input.source == SteerSource::VoicePartial
+                                && matches!(tool, "open_app" | "open_url" | "open_path");
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::RunCompleted,
                                 "Done", &final_summary).with_duration(started.elapsed().as_millis() as u64));
                             break;
@@ -1315,6 +1441,12 @@ impl AgentHarness {
                             self.live_status.write().action_flash = None;
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                 "Local action failed", e.to_string()));
+                            if foreground.is_some() || e.is::<crate::executor::ProtectedWindow>() {
+                                // Never let the planner retry a failed foreground binding.
+                                verification_state = VerificationState::Blocked;
+                                final_summary = e.to_string();
+                                break;
+                            }
                             last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
                             if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                         }
@@ -1912,7 +2044,11 @@ impl AgentHarness {
                                 // before Turn 1 has executed anything, preempt the slow LLM call immediately!
                                 let preempt_for_local = last_action_report.is_empty()
                                     && pinned_hwnd.is_none()
-                                    && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some();
+                                    && streamed_batch_reports.is_empty()
+                                    && (crate::local::early_launch(&input, Some(&self.executor.apps)).is_some()
+                                        || (!cfg.controller_observation_mode && active_lens_prompt.is_none()
+                                            && (quick::finalized(&input).is_some()
+                                                || last_snap.as_ref().is_some_and(|s| crate::local::foreground_answer(&input, s).is_some()))));
                                 if correction || restart_for_revision || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session) {
                                     // Explicit reversal/correction, local fast-path preemption, or tiny <6w
                                     // partial superseded by full utterance: cancel obsolete turn immediately!
@@ -1976,7 +2112,7 @@ impl AgentHarness {
                 }
                 Some(Err(e)) => {
                     let error = format!("{e:#}");
-                    let net = if cfg.network_health_monitoring {
+                    let net = if cfg.network_health_monitoring && !buadive_core::network::missing_provider_cli(&error) {
                         providers.network_monitor().probe(true).await
                     } else {
                         providers.network_monitor().snapshot()
@@ -1991,6 +2127,7 @@ impl AgentHarness {
                         diag,
                         FailureDiagnosis::QuotaExceeded
                             | FailureDiagnosis::AuthRequired
+                            | FailureDiagnosis::MissingCli
                             | FailureDiagnosis::InvalidModel
                     ) {
                         providers.invalidate_readiness(&cfg.provider);
@@ -3008,6 +3145,12 @@ impl AgentHarness {
                                     &run_id,
                                     TraceEvent::new(step, TraceEventKind::Error, "Tool Error", &emsg),
                                 );
+                                if err.is::<crate::executor::ProtectedWindow>() {
+                                    final_summary = err.to_string();
+                                    verification_state = VerificationState::Blocked;
+                                    aborted = true;
+                                    break;
+                                }
                                 batch_reports.push(format!("- {} ERROR: {err:#}", planned.tool));
                                 if verify_passes > 0 && last_snap.as_ref().is_some_and(is_canvas_app_snap) {
                                     // Don't burn a visual verification pass on a coordinate/tool error —
@@ -3046,7 +3189,11 @@ impl AgentHarness {
         }
 
         let total_ms = started.elapsed().as_millis() as u64;
-        if final_success && verification_state == VerificationState::Executed {
+        // A foreground command only requests a window state change. Windows may
+        // still be waiting for the user to accept or cancel a save prompt.
+        if final_success && verification_state == VerificationState::Executed
+            && crate::local::foreground_action(&input).is_none()
+        {
             verification_state = VerificationState::Verified;
         }
         let gstats = exec_gate.stats();
@@ -3063,6 +3210,14 @@ impl AgentHarness {
             m.duplicate_rejected += gstats.duplicate_rejected;
             m.started_before_speech_end |= started_before_speech_end;
             m.verification_state = verification_state;
+            if let Some(t) = input.speech_timing.filter(|_| input.is_final) {
+                m.final_transcript_ms = Some(t.recognized.saturating_duration_since(t.onset).as_millis() as u64);
+                if let Some(dispatch) = m.first_dispatch_ms.filter(|_| !m.started_before_speech_end) {
+                    m.speech_end_to_dispatch_ms = (started + Duration::from_millis(dispatch))
+                        .checked_duration_since(t.last_voiced).map(|d| d.as_millis() as u64);
+                }
+                m.speech_end_to_reply_ms = Some(t.last_voiced.elapsed().as_millis() as u64);
+            }
         });
         self.traces.finish_run(&run_id, final_success, &final_summary);
         {
@@ -3092,7 +3247,7 @@ impl AgentHarness {
         if provider_blocked {
             used_provider = false;
         }
-        if used_provider {
+        if used_provider && model_calls_count > 0 {
             // Pre-warm the NEXT standby ACP session in the background so the next command has 0ms setup!
             let bg_providers = providers.clone();
             let bg_provider = cfg.provider.clone();
@@ -3129,6 +3284,7 @@ impl AgentHarness {
 
         Ok(AgentRunOutcome {
             latest_input: input,
+            completed_early_launch,
             run_id,
             used_provider,
             provider_turns_in_session,
@@ -3208,6 +3364,13 @@ impl AgentHarness {
         committed_prefix: &mut String,
         notes: &mut Vec<String>,
     ) {
+        if input.signal == buadive_core::SteerSignal::Hold
+            && ev.source == SteerSource::VoiceFinal && ev.utterance.is_some()
+            && input.utterance == ev.utterance && input.session == ev.session
+            && !matches!(ev.signal, buadive_core::SteerSignal::Hold | buadive_core::SteerSignal::Stop)
+        {
+            self.hub.set_paused(false);
+        }
         match ev.source {
             SteerSource::VoicePartial
             | SteerSource::VoiceFinal
@@ -3250,6 +3413,14 @@ impl AgentHarness {
                 notes.push(format!("[SYSTEM]: {}", ev.text));
             }
         }
+    }
+}
+
+fn quick_snapshot(input: &SteerEvent) -> Option<UiSnapshot> {
+    match quick::finalized(input) {
+        Some(QuickRequest::Window { .. }) | Some(QuickRequest::Check(quick::Checks { screen: true, .. })) =>
+            Some(UiSnapshot { window: buadive_uia::engine::foreground_info(), ..Default::default() }),
+        _ => None,
     }
 }
 
@@ -3302,6 +3473,7 @@ fn is_explicit_correction(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     [
         "actually ",
+        "actually,",
         "instead ",
         "never mind",
         "nevermind",
